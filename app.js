@@ -202,17 +202,28 @@ let transitStations=[
  {stationId:'207000001',stationName:'의정부역 센트럴자이 방면',regionName:'의정부',mobileNo:'08001'},
  {stationId:'233000001',stationName:'화성 · 동탄 순환 정류장',regionName:'화성',mobileNo:'36001'}
 ];
+let transitStationsMode='presets';
+let busStationQuery='';
 let transitStatusMsg='';
 let transitArrivals=[];
 let transitActiveStation=null;
 let transitQueryTime='';
 let transitLoading=false;
+let busRouteFilter='';
+let busSoonOnly=false;
+let busAutoRefresh=false;
 let subwayStationQuery='';
 let subwayArrivals=[];
 let subwayActiveStation='';
 let subwayStatusMsg='';
 let subwayLoading=false;
-const SUBWAY_PRESETS=['강남','신촌','홍대입구','서울','잠실','사당','수원','판교'];
+let subwayLineFilter='전체';
+let subwayAutoRefresh=false;
+let transportPanel='all';
+let transitRefreshTimer=null;
+const TRANSIT_RECENT_KEY='vertex-transit-recent-v1';
+const BUS_PRESET_KEYWORDS=['수원역','판교역','강남역','사당역','정자역','동탄'];
+const SUBWAY_PRESETS=['강남','신촌','홍대입구','서울','잠실','사당','수원','판교','신논현'];
 let nearbyTransitData=null;
 let nearbyTransitLoading=false;
 let nearbyTransitMsg='';
@@ -222,6 +233,31 @@ let routeCalcResult=null;
 let routeCalcLoading=false;
 let routeCalcError='';
 let opsStatusData=null;
+let busFetchedAt=0;
+let subwayFetchedAt=0;
+let transitCountdownTimer=null;
+let watchedArrival=null;
+let favLiveMap={};
+let favRefreshBusy=false;
+let mapPointsData=null;
+let mapPointsLoading=false;
+let mapPointsMsg='';
+let mapSearchQuery='';
+let mapPinFilter='all';
+let mapSelectedPin=null;
+let mapZoom=13;
+let mapTileStyle='carto';
+let mapEngine='auto';
+let mapConfig=null;
+let kakaoSdkState='idle';
+let kakaoErrorReason='';
+let kakaoMapInstance=null;
+let kakaoOverlays=[];
+let kakaoPolylines=[];
+let leafletMap=null;
+let leafletLayer=null;
+let trackedBusRoute=null;
+let busRouteAutoTimer=null;
 let editKind='',editId='';
 let pendingAttachment=null;
 
@@ -315,6 +351,7 @@ function applyAppearance(){
    ?'<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>'
    :'<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
  }
+ if(page==='transport')syncTransitMap();
 }
 
 function store(push=true){
@@ -1353,79 +1390,925 @@ async function autoSyncNeisIfNeeded(force=false){
  render();
 }
 
+function getLiveRemainingSec(baseSec,fetchedAt){
+ if(baseSec==null||!Number.isFinite(Number(baseSec)))return null;
+ const base=Math.max(0,Math.round(Number(baseSec)));
+ if(!fetchedAt)return base;
+ const elapsed=Math.max(0,Math.floor((Date.now()-fetchedAt)/1000));
+ return Math.max(0,base-elapsed);
+}
+
+function formatCountdownShort(sec){
+ if(sec==null)return '대기';
+ if(sec<=25)return '곧 도착';
+ if(sec<60)return `${sec}초`;
+ if(sec<600){
+  const m=Math.floor(sec/60),s=sec%60;
+  return `${m}:${String(s).padStart(2,'0')}`;
+ }
+ const m=Math.round(sec/60);
+ if(m>=60){
+  const h=Math.floor(m/60),rm=m%60;
+  return rm?`${h}시간 ${rm}분`:`${h}시간`;
+ }
+ return `${m}분`;
+}
+
+function arrivalTone(sec){
+ if(sec==null)return 'muted';
+ if(sec<=90)return 'danger';
+ if(sec<=240)return 'warn';
+ return 'good';
+}
+
+function renderGaugeSvg({baseSec=null,fetchedAt=0,horizonSec=600,size=50,sub='',staticLabel=''}={}){
+ const liveSec=getLiveRemainingSec(baseSec,fetchedAt);
+ const sw=size>=62?5:4;
+ const r=Number(((size/2)-sw).toFixed(2));
+ const circ=Number((2*Math.PI*r).toFixed(2));
+ const ratio=liveSec==null?0.08:Math.max(0.06,Math.min(1,liveSec/Math.max(60,horizonSec)));
+ const offset=Number((circ*(1-ratio)).toFixed(2));
+ const tone=arrivalTone(liveSec);
+ const text=staticLabel||formatCountdownShort(liveSec);
+ const dataAttrs=liveSec!=null?`data-base="${Math.max(0,Math.round(Number(baseSec)))}" data-fetched="${fetchedAt||Date.now()}" data-horizon="${Math.max(60,horizonSec)}" data-circ="${circ}"`:'';
+ return `<div class="gauge-ring-wrap tone-${tone}" style="width:${size}px;height:${size}px" data-gauge-wrap>
+  <svg class="gauge-ring-svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" aria-hidden="true">
+   <circle class="gauge-track" cx="${size/2}" cy="${size/2}" r="${r}" stroke-width="${sw}" />
+   <circle class="gauge-arc" ${dataAttrs?`data-gauge-circle ${dataAttrs}`:''} cx="${size/2}" cy="${size/2}" r="${r}" stroke-width="${sw}" stroke-dasharray="${circ}" stroke-dashoffset="${offset}" transform="rotate(-90 ${size/2} ${size/2})" />
+  </svg>
+  <div class="gauge-center">
+   <span class="gauge-label tabular" ${dataAttrs?`data-gauge-text ${dataAttrs}`:''}>${esc(text)}</span>
+   ${sub?`<small class="gauge-sub">${esc(sub)}</small>`:''}
+  </div>
+ </div>`;
+}
+
+function syncTransitCountdownTimer(){
+ if(transitCountdownTimer){clearInterval(transitCountdownTimer);transitCountdownTimer=null}
+ if(!globalThis.location?.protocol?.startsWith('http')||typeof setInterval!=='function')return;
+ if(page!=='transport'&&page!=='home')return;
+ transitCountdownTimer=setInterval(()=>{
+  if(page!=='transport'&&page!=='home'){
+   clearInterval(transitCountdownTimer);transitCountdownTimer=null;return;
+  }
+  document.querySelectorAll?.('[data-gauge-circle]').forEach(c=>{
+   const base=Number(c.dataset.base);
+   const fetched=Number(c.dataset.fetched)||0;
+   const horizon=Math.max(60,Number(c.dataset.horizon)||600);
+   const circ=Number(c.dataset.circ)||100;
+   const rem=getLiveRemainingSec(base,fetched);
+   if(rem==null)return;
+   const ratio=Math.max(0.06,Math.min(1,rem/horizon));
+   c.style.strokeDashoffset=String(Number((circ*(1-ratio)).toFixed(2)));
+   const wrap=c.closest('[data-gauge-wrap]');
+   if(wrap){
+    wrap.classList.remove('tone-good','tone-warn','tone-danger','tone-muted');
+    wrap.classList.add(`tone-${arrivalTone(rem)}`);
+   }
+  });
+  document.querySelectorAll?.('[data-gauge-text]').forEach(el=>{
+   const base=Number(el.dataset.base);
+   const fetched=Number(el.dataset.fetched)||0;
+   const rem=getLiveRemainingSec(base,fetched);
+   if(rem!=null)el.textContent=formatCountdownShort(rem);
+  });
+  if(watchedArrival&&!watchedArrival.alerted){
+   const rem=getLiveRemainingSec(watchedArrival.baseSec,watchedArrival.fetchedAt);
+   if(rem!=null&&rem<=120){
+    watchedArrival.alerted=true;
+    playBell();
+    toast(`도착 임박 알림: ${watchedArrival.label} (${formatCountdownShort(rem)})`);
+    try{
+     if(typeof Notification!=='undefined'&&Notification.permission==='granted'){
+      new Notification('Vertex 교통 도착 알림',{body:`${watchedArrival.label} · ${formatCountdownShort(rem)}`});
+     }
+    }catch{}
+    document.querySelectorAll?.('[data-watch-key]').forEach(btn=>{
+     if(btn.dataset.watchKey===watchedArrival.key)btn.textContent='알림 완료';
+    });
+   }
+  }
+ },1000);
+}
+
+function toggleWatchArrival(key,label,baseSec,fetchedAt){
+ if(watchedArrival?.key===key){
+  watchedArrival=null;
+  toast('도착 알림을 해제했어요');
+  render();
+  return;
+ }
+ const live=getLiveRemainingSec(baseSec,fetchedAt);
+ if(live==null){toast('도착 예정 시각 정보가 있는 노선만 알림을 설정할 수 있어요.');return}
+ watchedArrival={key,label,baseSec:Number(baseSec),fetchedAt:Number(fetchedAt)||Date.now(),alerted:live<=120};
+ try{
+  if(typeof Notification!=='undefined'&&Notification.permission==='default'){
+   Notification.requestPermission?.().catch(()=>{});
+  }
+ }catch{}
+ if(watchedArrival.alerted){
+  playBell();
+  toast(`${label} — 이미 2분 이내 도착 예정입니다!`);
+ }else{
+  toast(`${label} 2분 전 도착 알림을 켰어요`);
+ }
+ render();
+}
+
+function loadTransitRecent(){
+ try{
+  const raw=JSON.parse(localStorage.getItem(TRANSIT_RECENT_KEY)||'{}');
+  return {
+   buses:Array.isArray(raw?.buses)?raw.buses.slice(0,6):[],
+   subways:Array.isArray(raw?.subways)?raw.subways.slice(0,6):[]
+  };
+ }catch{return {buses:[],subways:[]}}
+}
+
+function saveTransitRecentBus(station){
+ if(!station?.stationId)return;
+ try{
+  const cur=loadTransitRecent();
+  const next=[{stationId:String(station.stationId),stationName:String(station.stationName||`정류장 ${station.stationId}`)},...cur.buses.filter(x=>x.stationId!==String(station.stationId))].slice(0,6);
+  localStorage.setItem(TRANSIT_RECENT_KEY,JSON.stringify({...cur,buses:next}));
+ }catch{}
+}
+
+function saveTransitRecentSubway(name){
+ const clean=String(name||'').trim().replace(/역$/,'');
+ if(!clean)return;
+ try{
+  const cur=loadTransitRecent();
+  const next=[clean,...cur.subways.filter(x=>x!==clean)].slice(0,6);
+  localStorage.setItem(TRANSIT_RECENT_KEY,JSON.stringify({...cur,subways:next}));
+ }catch{}
+}
+
+function syncTransitAutoRefresh(){
+ if(transitRefreshTimer){clearInterval(transitRefreshTimer);transitRefreshTimer=null}
+ if(page!=='transport'||!globalThis.location?.protocol?.startsWith('http'))return;
+ if(!((busAutoRefresh&&transitActiveStation)||(subwayAutoRefresh&&subwayActiveStation)))return;
+ transitRefreshTimer=setInterval(()=>{
+  if(page!=='transport'){clearInterval(transitRefreshTimer);transitRefreshTimer=null;return}
+  if(busAutoRefresh&&transitActiveStation&&!transitLoading){
+   fetchBusArrival(transitActiveStation.stationId,transitActiveStation.stationName,{silent:true});
+  }
+  if(subwayAutoRefresh&&subwayActiveStation&&!subwayLoading){
+   fetchSubwayArrival(subwayActiveStation,{silent:true});
+  }
+ },15000);
+}
+
+function busRouteBadgeInfo(b){
+ const cd=String(b.routeTypeCd||'');
+ const nm=String(b.routeName||'');
+ if(['11','14','16','17','21','22'].includes(cd)||/^(M|G|P)\d/i.test(nm)||/직행|광역/.test(b.routeTypeName||''))return {cls:'is-express',label:b.routeTypeName||'직행/광역'};
+ if(['12','23'].includes(cd)||/좌석/.test(b.routeTypeName||''))return {cls:'is-seat',label:b.routeTypeName||'좌석'};
+ if(cd==='30'||/마을/.test(b.routeTypeName||''))return {cls:'is-village',label:b.routeTypeName||'마을'};
+ return {cls:'is-city',label:b.routeTypeName||'일반'};
+}
+
+function getFilteredBusArrivals(){
+ const q=busRouteFilter.trim().toLowerCase();
+ return transitArrivals.filter(b=>{
+  if(q&&!String(b.routeName||'').toLowerCase().includes(q)&&!String(b.routeDestName||'').toLowerCase().includes(q))return false;
+  if(busSoonOnly&&(b.predictTime1==null||b.predictTime1>5))return false;
+  return true;
+ });
+}
+
+function renderBusArrivalRowsHtml(){
+ const filtered=getFilteredBusArrivals();
+ if(!transitArrivals.length)return `<div class="empty">${esc(transitActiveStation?.stationName||'선택한 정류장')}에 도착 예정인 버스가 없습니다.</div>`;
+ if(!filtered.length)return `<div class="empty">조건에 맞는 버스가 없습니다. 필터를 지워 전체 ${transitArrivals.length}개 노선을 확인해 보세요.</div>`;
+ return filtered.slice(0,25).map(b=>{
+  const badge=busRouteBadgeInfo(b);
+  const baseSec=b._baseSec??(b.predictTime1!=null?(b.predictTime1<=1?45:Number(b.predictTime1)*60):null);
+  const watchKey=`bus:${transitActiveStation?.stationId||''}:${b.routeId||b.routeName}`;
+  const isWatching=watchedArrival?.key===watchKey;
+  const isTracked=trackedBusRoute?.routeId===String(b.routeId||'');
+  const metaParts=[];
+  metaParts.push(b.locationNo1!=null?`${b.locationNo1}번째 전${b.stationNm1?` (${esc(b.stationNm1)})`:''}`:'도착 정보 대기 중');
+  if(b.remainSeatCnt1!=null)metaParts.push(`<span class="meta-tag-good">빈좌석 ${b.remainSeatCnt1}석</span>`);
+  if(b.lowPlate1)metaParts.push(`<span class="meta-tag-accent">저상</span>`);
+  if(b.predictTime2!=null)metaParts.push(`다음 ${b.predictTime2}분${b.remainSeatCnt2!=null?` (${b.remainSeatCnt2}석)`:''}`);
+  return `<div class="transit-row ${isTracked?'is-tracked':''}">
+   <div class="transit-row-main">
+    <span class="bus-route-code ${badge.cls}">${esc(b.routeName)}</span>
+    <div class="transit-row-info">
+     <strong>${esc(b.routeDestName||'종점 방면')}</strong>
+     <p>${metaParts.join(' · ')}</p>
+    </div>
+   </div>
+   <div class="transit-row-gauge-side">
+    ${b.routeId?`<button class="small-btn ${isTracked?'active-toggle':''}" data-action="trackBusRoute" data-route-id="${esc(b.routeId)}" data-route-name="${esc(b.routeName)}" data-route-type="${esc(b.routeTypeCd||'')}" data-dest="${esc(b.routeDestName||'')}" data-plate="${esc(b.plateNo1||'')}" data-station-id="${esc(transitActiveStation?.stationId||'')}" data-station-name="${esc(transitActiveStation?.stationName||'')}" title="어디 정류장쯤 있는지 실시간 노선 보기">${isTracked?'위치 추적중':'실시간 위치'}</button>`:''}
+    ${baseSec!=null?`<button class="watch-bell-btn ${isWatching?'active':''}" data-action="watchArrival" data-watch-key="${esc(watchKey)}" data-label="${esc(`${b.routeName}번 버스`)}" data-base="${baseSec}" data-fetched="${busFetchedAt}" title="도착 2분 전 알림">${isWatching?'알림중':'2분알림'}</button>`:''}
+    ${renderGaugeSvg({baseSec,fetchedAt:busFetchedAt,horizonSec:900,size:50})}
+   </div>
+  </div>`;
+ }).join('');
+}
+
 async function searchBusStations(keyword=''){
  if(typeof fetch!=='function'||!globalThis.location?.protocol?.startsWith('http'))return;
+ busStationQuery=String(keyword||'').trim();
  transitStatusMsg='경기도 버스 정류장을 검색하는 중…';render();
  try{
-  const res=await fetch(`/api/transit?action=stations&keyword=${encodeURIComponent(keyword.trim())}`);
+  const res=await fetch(`/api/transit?action=stations&keyword=${encodeURIComponent(busStationQuery)}`);
   const data=await res.json();
   if(!res.ok){transitStatusMsg=data.error||'정류장 검색 실패';render();return}
   transitStations=Array.isArray(data.stations)?data.stations:[];
+  transitStationsMode=busStationQuery?'search':'presets';
   transitStatusMsg=data.note||(transitStations.length?`${transitStations.length}개 정류장을 표시합니다.`:'일치하는 정류장이 없습니다.');
  }catch{transitStatusMsg='교통 서버에 연결하지 못했습니다.'}
  render();
 }
 
-async function fetchBusArrival(stationId,stationName=''){
+async function fetchBusArrival(stationId,stationName='',opts={}){
  if(typeof fetch!=='function'||!globalThis.location?.protocol?.startsWith('http'))return;
  if(!stationId){toast('정류장 ID를 확인해 주세요.');return}
- transitLoading=true;
- transitActiveStation={stationId,stationName:stationName||`정류장 ${stationId}`};
- transitStatusMsg=`${transitActiveStation.stationName} 실시간 도착 정보 조회 중…`;
- render();
+ const isSameStation=transitActiveStation?.stationId===String(stationId);
+ if(!isSameStation){busRouteFilter='';busSoonOnly=false}
+ if(!opts.silent){
+  transitLoading=true;
+  transitActiveStation={stationId:String(stationId),stationName:stationName||`정류장 ${stationId}`};
+  transitStatusMsg=`${transitActiveStation.stationName} 실시간 도착 정보 조회 중…`;
+  render();
+ }
  try{
   const res=await fetch(`/api/transit?action=arrival&stationId=${encodeURIComponent(stationId)}`);
   const data=await res.json();
   transitLoading=false;
   if(!res.ok){
-   transitArrivals=[];
+   if(!opts.silent)transitArrivals=[];
    transitStatusMsg=data.error||'버스 도착 정보를 불러오지 못했습니다.';
    render();
    return;
   }
-  transitArrivals=Array.isArray(data.arrivals)?data.arrivals:[];
+  busFetchedAt=Date.now();
+  transitArrivals=(Array.isArray(data.arrivals)?data.arrivals:[]).map(b=>({
+   ...b,
+   _baseSec:b.predictTime1!=null?(Number(b.predictTime1)<=1?45:Number(b.predictTime1)*60):null
+  }));
   transitQueryTime=data.queryTime||'';
+  if(data.stationName&&(!stationName||stationName.startsWith('정류장 ')))transitActiveStation={stationId:String(stationId),stationName:data.stationName};
+  saveTransitRecentBus(transitActiveStation);
+  const fastest=transitArrivals.find(x=>x._baseSec!=null);
+  favLiveMap[`bus:${transitActiveStation.stationId}`]=fastest
+   ?{baseSec:fastest._baseSec,fetchedAt:busFetchedAt,route:fastest.routeName}
+   :{baseSec:null,fetchedAt:busFetchedAt,route:''};
   transitStatusMsg=transitArrivals.length
-   ?`${transitActiveStation.stationName} 도착 예정 노선 ${transitArrivals.length}개 조회 완료`
+   ?`${transitActiveStation.stationName} · 노선 ${transitArrivals.length}개`
    :(data.info||'현재 운행 중인 도착 예정 버스가 없습니다.');
  }catch{
- transitLoading=false;
- transitArrivals=[];
- transitStatusMsg='경기도 버스 서버에 연결하지 못했습니다.';
+  transitLoading=false;
+  if(!opts.silent)transitArrivals=[];
+  transitStatusMsg='경기도 버스 서버에 연결하지 못했습니다.';
  }
+ syncTransitAutoRefresh();
  render();
 }
 
-async function fetchSubwayArrival(stationName=''){
+async function fetchSubwayArrival(stationName='',opts={}){
  if(typeof fetch!=='function'||!globalThis.location?.protocol?.startsWith('http'))return;
  const name=String(stationName||'').trim();
  if(!name){toast('조회할 지하철역 이름을 입력해 주세요.');return}
- subwayStationQuery=name;
- subwayLoading=true;
- subwayActiveStation=name;
- subwayStatusMsg=`${name}역 실시간 열차 도착 정보 조회 중…`;
- render();
+ const cleanName=name.length>1&&name.endsWith('역')?name.slice(0,-1):name;
+ const isSame=subwayActiveStation===cleanName;
+ if(!isSame)subwayLineFilter='전체';
+ subwayStationQuery=cleanName;
+ if(!opts.silent){
+  subwayLoading=true;
+  subwayActiveStation=cleanName;
+  subwayStatusMsg=`${cleanName}역 실시간 열차 도착 정보 조회 중…`;
+  render();
+ }
  try{
-  const res=await fetch(`/api/transit?action=subway&station=${encodeURIComponent(name)}`);
+  const res=await fetch(`/api/transit?action=subway&station=${encodeURIComponent(cleanName)}`);
   const data=await res.json();
   subwayLoading=false;
   if(!res.ok){
-   subwayArrivals=[];
+   if(!opts.silent)subwayArrivals=[];
    subwayStatusMsg=data.error||'지하철 도착 정보를 불러오지 못했습니다.';
    render();
    return;
   }
-  subwayArrivals=Array.isArray(data.arrivals)?data.arrivals:[];
-  subwayActiveStation=data.station||name;
+  subwayFetchedAt=Date.now();
+  subwayArrivals=(Array.isArray(data.arrivals)?data.arrivals:[]).map(b=>{
+   let baseSec=Number(b.barvlDt)>0?Number(b.barvlDt):null;
+   if(baseSec==null){
+    if(/당역|도착|진입/.test(b.arvlMsg2||''))baseSec=25;
+    else if(/전역/.test(b.arvlMsg2||''))baseSec=100;
+   }
+   return {...b,_baseSec:baseSec};
+  });
+  subwayActiveStation=data.station||cleanName;
+  saveTransitRecentSubway(subwayActiveStation);
+  const fastest=subwayArrivals.filter(x=>x._baseSec!=null).sort((a,b)=>a._baseSec-b._baseSec)[0];
+  favLiveMap[`sub:${subwayActiveStation}`]=fastest
+   ?{baseSec:fastest._baseSec,fetchedAt:subwayFetchedAt,route:fastest.lineName}
+   :{baseSec:null,fetchedAt:subwayFetchedAt,route:''};
   subwayStatusMsg=subwayArrivals.length
-   ?`${subwayActiveStation}역 도착 예정 열차 ${subwayArrivals.length}건 조회 완료`
+   ?`${subwayActiveStation}역 도착 예정 열차 ${subwayArrivals.length}건`
    :(data.info||`'${subwayActiveStation}'역의 현재 도착 예정 열차가 없습니다.`);
  }catch{
   subwayLoading=false;
-  subwayArrivals=[];
+  if(!opts.silent)subwayArrivals=[];
   subwayStatusMsg='서울시 지하철 서버에 연결하지 못했습니다.';
  }
+ syncTransitAutoRefresh();
  render();
+}
+
+async function refreshAllFavorites(silent=false){
+ if(typeof fetch!=='function'||!globalThis.location?.protocol?.startsWith('http'))return;
+ const favs=(state.transitFavorites||[]).slice(0,5);
+ if(!favs.length){if(!silent)toast('즐겨찾기한 역이나 정류장이 없습니다.');return}
+ favRefreshBusy=true;
+ if(!silent)render();
+ await Promise.allSettled(favs.map(async f=>{
+  const isBus=/^\d{8,10}$/.test(String(f.code||''));
+  const isSub=f.kind==='지하철';
+  try{
+   if(isBus){
+    const r=await fetch(`/api/transit?action=arrival&stationId=${encodeURIComponent(f.code)}`);
+    if(!r.ok)return;
+    const d=await r.json();
+    const now=Date.now();
+    const arr=(Array.isArray(d.arrivals)?d.arrivals:[]).map(b=>({...b,_baseSec:b.predictTime1!=null?(Number(b.predictTime1)<=1?45:Number(b.predictTime1)*60):null}));
+    const fastest=arr.find(x=>x._baseSec!=null);
+    favLiveMap[`bus:${f.code}`]=fastest?{baseSec:fastest._baseSec,fetchedAt:now,route:fastest.routeName}:{baseSec:null,fetchedAt:now,route:''};
+   }else if(isSub){
+    const clean=String(f.name||'').trim().replace(/역$/,'');
+    const r=await fetch(`/api/transit?action=subway&station=${encodeURIComponent(clean)}`);
+    if(!r.ok)return;
+    const d=await r.json();
+    const now=Date.now();
+    const arr=(Array.isArray(d.arrivals)?d.arrivals:[]).map(b=>{
+     let sec=Number(b.barvlDt)>0?Number(b.barvlDt):(/당역|도착|진입/.test(b.arvlMsg2||'')?25:/전역/.test(b.arvlMsg2||'')?100:null);
+     return {...b,_baseSec:sec};
+    }).filter(x=>x._baseSec!=null).sort((a,b)=>a._baseSec-b._baseSec);
+    const fastest=arr[0];
+    favLiveMap[`sub:${clean}`]=fastest?{baseSec:fastest._baseSec,fetchedAt:now,route:fastest.lineName}:{baseSec:null,fetchedAt:now,route:''};
+   }
+  }catch{}
+ }));
+ favRefreshBusy=false;
+ if(!silent)toast('즐겨찾기 실시간 도착 시간을 갱신했어요');
+ render();
+}
+
+function destroyTransitMap(){
+ if(leafletMap){
+  try{leafletMap.remove()}catch{}
+  leafletMap=null;
+  leafletLayer=null;
+ }
+ if(kakaoOverlays.length){
+  for(const ov of kakaoOverlays){try{ov.setMap(null)}catch{}}
+  kakaoOverlays=[];
+ }
+ if(kakaoPolylines.length){
+  for(const pl of kakaoPolylines){try{pl.setMap(null)}catch{}}
+  kakaoPolylines=[];
+ }
+ if(kakaoMapInstance){
+  kakaoMapInstance=null;
+ }
+}
+
+function syncBusRouteAutoTimer(){
+ if(busRouteAutoTimer){clearInterval(busRouteAutoTimer);busRouteAutoTimer=null}
+ if(page!=='transport'||!trackedBusRoute?.routeId||!globalThis.location?.protocol?.startsWith('http'))return;
+ busRouteAutoTimer=setInterval(()=>{
+  if(page!=='transport'||!trackedBusRoute?.routeId){
+   clearInterval(busRouteAutoTimer);busRouteAutoTimer=null;return;
+  }
+  if(!trackedBusRoute.loading){
+   trackBusRoute({
+    routeId:trackedBusRoute.routeId,
+    routeName:trackedBusRoute.routeName,
+    routeTypeCd:trackedBusRoute.routeTypeCd,
+    routeDestName:trackedBusRoute.routeDestName,
+    plateNo:trackedBusRoute.targetPlateNo,
+    stationId:trackedBusRoute.targetStationId,
+    stationName:trackedBusRoute.targetStationName,
+    silent:true,
+    keepDirection:true
+   });
+  }
+ },12000);
+}
+
+async function trackBusRoute({routeId,routeName='',routeTypeCd='',routeDestName='',plateNo='',stationId='',stationName='',silent=false,keepDirection=false}={}){
+ if(typeof fetch!=='function'||!globalThis.location?.protocol?.startsWith('http')||!routeId)return null;
+ const targetStationId=String(stationId||transitActiveStation?.stationId||(mapSelectedPin?.type==='bus'?mapSelectedPin.id:'')||'');
+ const targetStationName=String(stationName||transitActiveStation?.stationName||(mapSelectedPin?.type==='bus'?mapSelectedPin.name:'')||'');
+ const prevDir=trackedBusRoute?.routeId===String(routeId)?trackedBusRoute.direction:'up';
+ if(!silent){
+  trackedBusRoute={
+   routeId:String(routeId),
+   routeName:String(routeName||''),
+   routeTypeCd:String(routeTypeCd||''),
+   routeDestName:String(routeDestName||''),
+   targetStationId,
+   targetStationName,
+   targetPlateNo:String(plateNo||''),
+   direction:prevDir,
+   data:trackedBusRoute?.routeId===String(routeId)?trackedBusRoute.data:null,
+   loading:true,
+   error:'',
+   fetchedAt:trackedBusRoute?.fetchedAt||0
+  };
+  render();
+ }
+ try{
+  const res=await fetch(`/api/transit?action=bus_route&routeId=${encodeURIComponent(routeId)}`);
+  const data=await res.json();
+  if(!res.ok){
+   if(trackedBusRoute){trackedBusRoute.loading=false;trackedBusRoute.error=data.error||'노선 실시간 위치를 불러오지 못했습니다.';render()}
+   return null;
+  }
+  const hasUp=targetStationId&&(data.upStops||[]).some(s=>s.stationId===targetStationId);
+  const hasDown=targetStationId&&(data.downStops||[]).some(s=>s.stationId===targetStationId);
+  let dir=keepDirection?prevDir:'up';
+  if(!keepDirection){
+   if(hasDown&&!hasUp)dir='down';
+   else if(hasUp)dir='up';
+  }
+  trackedBusRoute={
+   routeId:String(routeId),
+   routeName:String(data.route?.routeName||routeName||''),
+   routeTypeCd:String(data.route?.routeTypeCd||routeTypeCd||''),
+   routeDestName:String(routeDestName||''),
+   targetStationId,
+   targetStationName,
+   targetPlateNo:String(plateNo||trackedBusRoute?.targetPlateNo||''),
+   direction:dir,
+   data,
+   loading:false,
+   error:'',
+   fetchedAt:Date.now()
+  };
+  syncBusRouteAutoTimer();
+  render();
+  if(!silent){
+   setTimeout(()=>{
+    const targetRow=document.querySelector?.('.route-stop-row.is-target');
+    targetRow?.scrollIntoView?.({block:'center',behavior:'smooth'});
+   },120);
+  }
+  return data;
+ }catch{
+  if(trackedBusRoute){
+   trackedBusRoute.loading=false;
+   trackedBusRoute.error='버스 노선 위치 서버에 연결하지 못했습니다.';
+   render();
+  }
+  return null;
+ }
+}
+
+function closeTrackedBusRoute(){
+ trackedBusRoute=null;
+ syncBusRouteAutoTimer();
+ render();
+}
+
+async function ensureMapConfig(){
+ if(mapConfig||typeof fetch!=='function'||!globalThis.location?.protocol?.startsWith('http'))return mapConfig;
+ try{
+  const res=await fetch('/api/map/config');
+  if(res.ok){
+   mapConfig=await res.json();
+   if(mapConfig?.kakaoConfigured&&mapConfig?.kakaoJsKey&&mapEngine!=='osm'&&kakaoSdkState==='idle'){
+    loadKakaoMapsSdk(mapConfig.kakaoJsKey);
+   }
+  }
+ }catch{}
+ return mapConfig;
+}
+
+function loadKakaoMapsSdk(appKey){
+ if(!appKey||typeof document==='undefined'||typeof window==='undefined')return;
+ if(window.kakao?.maps?.Map){
+  kakaoSdkState='ready';
+  if(page==='transport')syncTransitMap();
+  return;
+ }
+ if(kakaoSdkState==='loading')return;
+ kakaoSdkState='loading';
+ const existing=document.getElementById('kakao-maps-sdk');
+ if(existing)existing.remove();
+ const script=document.createElement('script');
+ script.id='kakao-maps-sdk';
+ script.async=true;
+ script.src=`https://dapi.kakao.com/v2/maps/sdk.js?appkey=${encodeURIComponent(appKey)}&libraries=services&autoload=false`;
+ const timer=setTimeout(()=>{
+  if(kakaoSdkState==='loading'){
+   kakaoSdkState='error';
+   kakaoErrorReason='Kakao Web 도메인 미등록 또는 SDK 응답 지연';
+   if(page==='transport')render();
+  }
+ },4000);
+ script.onload=()=>{
+  clearTimeout(timer);
+  if(window.kakao?.maps?.load){
+   window.kakao.maps.load(()=>{
+    kakaoSdkState='ready';
+    kakaoErrorReason='';
+    if(page==='transport')render();
+   });
+  }else{
+   kakaoSdkState='error';
+   kakaoErrorReason='Kakao Web 도메인 미등록 (401 domain mismatched)';
+   if(page==='transport')render();
+  }
+ };
+ script.onerror=()=>{
+  clearTimeout(timer);
+  kakaoSdkState='error';
+  kakaoErrorReason='Kakao Web 도메인 미등록 (401 domain mismatched)';
+  if(page==='transport')render();
+ };
+ document.head?.appendChild(script);
+}
+
+async function fetchMapPoints({useGps=false,keyword='',lat=null,lon=null,label='',useSavedOrWeather=false,silent=false}={}){
+ if(typeof fetch!=='function'||!globalThis.location?.protocol?.startsWith('http'))return null;
+ if(useGps){
+  if(!navigator.geolocation){toast('이 브라우저는 GPS 위치 감지를 지원하지 않아요.');return null}
+  mapPointsLoading=true;
+  mapPointsMsg='현재 GPS 위치를 확인하고 지도에 정류장·역을 불러오는 중…';
+  render();
+  navigator.geolocation.getCurrentPosition(async pos=>{
+   const glat=Math.round(pos.coords.latitude*10000)/10000;
+   const glon=Math.round(pos.coords.longitude*10000)/10000;
+   await fetchMapPoints({lat:glat,lon:glon,label:'현재 GPS 위치'});
+  },()=>{
+   mapPointsLoading=false;
+   mapPointsMsg='위치 권한을 확인하지 못했습니다. 역 이름이나 동네를 검색해 보세요.';
+   render();
+  });
+  return null;
+ }
+ mapPointsLoading=true;
+ if(keyword)mapSearchQuery=keyword;
+ if(!silent){
+  mapPointsMsg=keyword?`'${keyword}' 주변 역·정류장을 지도에 불러오는 중…`:'지도 주변 지하철역·버스 정류장을 불러오는 중…';
+  render();
+ }
+ try{
+  // If Kakao Places SDK is ready and user entered a Korean keyword, resolve exact coords client-side too
+  if(keyword&&lat==null&&lon==null&&typeof window!=='undefined'&&window.kakao?.maps?.services?.Places){
+   const kGeo=await new Promise(resolve=>{
+    try{
+     const ps=new window.kakao.maps.services.Places();
+     ps.keywordSearch(keyword,(result,status)=>{
+      if(status===window.kakao.maps.services.Status.OK&&result?.[0]){
+       resolve({lat:Number(result[0].y),lon:Number(result[0].x),label:result[0].place_name||keyword});
+      }else resolve(null);
+     });
+    }catch{resolve(null)}
+   });
+   if(kGeo&&Number.isFinite(kGeo.lat)&&Number.isFinite(kGeo.lon)){
+    lat=kGeo.lat;lon=kGeo.lon;label=label||kGeo.label;
+   }
+  }
+  const qs=new URLSearchParams({action:'map_points'});
+  if(keyword)qs.set('keyword',keyword);
+  if(Number.isFinite(Number(lat))&&Number.isFinite(Number(lon))&&lat!=null&&lon!=null){
+   qs.set('lat',String(lat));qs.set('lon',String(lon));
+  }else if(useSavedOrWeather){
+   if(Number.isFinite(state.profile.homeLat)&&Number.isFinite(state.profile.homeLon)){
+    qs.set('lat',String(state.profile.homeLat));qs.set('lon',String(state.profile.homeLon));
+    qs.set('label',state.profile.homeAddress||'집');
+   }else if(state.profile.homeAddress){
+    qs.set('keyword',state.profile.homeAddress);
+   }else{
+    qs.set('lat',String(state.profile.weatherLat||37.5665));
+    qs.set('lon',String(state.profile.weatherLon||126.9780));
+    qs.set('label',state.profile.weatherCity||'서울');
+   }
+  }
+  if(label)qs.set('label',label);
+  const res=await fetch(`/api/transit?${qs.toString()}`);
+  const data=await res.json();
+  mapPointsLoading=false;
+  if(!res.ok){
+   mapPointsMsg=data.error||'지도 교통 데이터를 불러오지 못했습니다.';
+   render();return null;
+  }
+  mapPointsData=data;
+  mapPointsMsg=`${data.center?.label||'선택 지점'} · 지하철 ${data.subways?.length||0}역 · 버스 ${data.buses?.length||0}정류장`;
+  if(keyword){
+   const cleanKw=keyword.replace(/역$/,'').toLowerCase();
+   const matchedSub=(data.subways||[]).find(s=>s.name.toLowerCase().includes(cleanKw));
+   const matchedBus=(data.buses||[]).find(b=>b.stationName.toLowerCase().includes(keyword.toLowerCase()));
+   if(matchedSub){
+    mapSelectedPin={type:'subway',id:matchedSub.name,name:`${matchedSub.name}역`,meta:`${matchedSub.line} · 도보 ${matchedSub.walkMinutes}분`,lat:matchedSub.lat,lon:matchedSub.lon};
+    fetchSubwayArrival(matchedSub.name,{silent:true});
+   }else if(matchedBus){
+    mapSelectedPin={type:'bus',id:matchedBus.stationId,name:matchedBus.stationName,meta:`${matchedBus.regionName} · 도보 ${matchedBus.walkMinutes}분`,lat:matchedBus.lat,lon:matchedBus.lon};
+    fetchBusArrival(matchedBus.stationId,matchedBus.stationName,{silent:true});
+   }
+  }else if(!mapSelectedPin&&(data.subways?.[0]||data.buses?.[0])){
+   const s=data.subways?.[0];
+   if(s){
+    mapSelectedPin={type:'subway',id:s.name,name:`${s.name}역`,meta:`${s.line} · 도보 ${s.walkMinutes}분`,lat:s.lat,lon:s.lon};
+   }
+  }
+  render();
+  return data;
+ }catch{
+  mapPointsLoading=false;
+  mapPointsMsg='지도 교통 데이터를 불러오는 중 연결 오류가 발생했습니다.';
+  render();
+  return null;
+ }
+}
+
+function selectMapPin(pin){
+ if(!pin)return;
+ mapSelectedPin=pin;
+ if(pin.type==='subway'){
+  fetchSubwayArrival(pin.id);
+ }else if(pin.type==='bus'){
+  fetchBusArrival(pin.id,pin.name);
+ }else{
+  render();
+ }
+}
+
+function getTrackedRouteRenderData(){
+ if(!trackedBusRoute?.data)return null;
+ const d=trackedBusRoute.data;
+ const dir=trackedBusRoute.direction==='down'?'down':'up';
+ const stops=dir==='down'?(d.downStops||[]):(d.upStops||[]);
+ const allBuses=Array.isArray(d.buses)?d.buses:[];
+ const dirBuses=allBuses.filter(b=>b.direction===dir);
+ const buses=dirBuses.length?dirBuses:allBuses;
+ const targetIdx=trackedBusRoute.targetStationId?stops.findIndex(s=>s.stationId===trackedBusRoute.targetStationId):-1;
+ const color=busRouteBadgeInfo({routeTypeCd:trackedBusRoute.routeTypeCd,routeName:trackedBusRoute.routeName}).cls==='is-express'?'#e11d48':busRouteBadgeInfo({routeTypeCd:trackedBusRoute.routeTypeCd,routeName:trackedBusRoute.routeName}).cls==='is-village'?'#059669':'#0284c7';
+ return {dir,stops,buses,targetIdx,color};
+}
+
+function createTransitTileLayer(style,directFallback=false){
+ const isDark=state?.settings?.theme==='dark';
+ if(directFallback){
+  return L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',{
+   attribution:'Tiles &copy; Esri',
+   maxZoom:18
+  });
+ }
+ const targetStyle=style==='esri'?'esri':(isDark?'dark':'voyager');
+ return L.tileLayer(`/api/map/tile?style=${targetStyle}&z={z}&x={x}&y={y}`,{
+  attribution:style==='esri'?'Tiles &copy; Esri':'&copy; OpenStreetMap &amp; CARTO',
+  maxZoom:style==='esri'?18:19
+ });
+}
+
+function syncKakaoTransitMap(el,centerLat,centerLon){
+ if(typeof window==='undefined'||!window.kakao?.maps?.Map)return false;
+ try{
+  const level=Math.max(1,Math.min(11,17-(mapZoom||13)));
+  const map=new window.kakao.maps.Map(el,{
+   center:new window.kakao.maps.LatLng(centerLat,centerLon),
+   level
+  });
+  kakaoMapInstance=map;
+  map.addControl(new window.kakao.maps.ZoomControl(),window.kakao.maps.ControlPosition.RIGHT);
+  window.kakao.maps.event.addListener(map,'zoom_changed',()=>{
+   if(kakaoMapInstance)mapZoom=Math.max(8,Math.min(18,17-kakaoMapInstance.getLevel()));
+  });
+  window.kakao.maps.event.addListener(map,'click',mouseEvent=>{
+   const ll=mouseEvent?.latLng;
+   if(!ll)return;
+   fetchMapPoints({lat:Number(ll.getLat().toFixed(5)),lon:Number(ll.getLng().toFixed(5)),label:'지도 선택 지점'});
+  });
+
+  const addOverlay=(lat,lon,html,zIndex=3)=>{
+   const ov=new window.kakao.maps.CustomOverlay({
+    position:new window.kakao.maps.LatLng(lat,lon),
+    content:html,
+    yAnchor:0.5,
+    zIndex
+   });
+   ov.setMap(map);
+   kakaoOverlays.push(ov);
+   return ov;
+  };
+
+  if(mapPointsData?.center){
+   const c=mapPointsData.center;
+   const centerEl=document.createElement('div');
+   centerEl.className='vertex-center-pin';
+   centerEl.title=c.label||'기준 위치';
+   addOverlay(c.lat,c.lon,centerEl,2);
+  }
+
+  const subways=(mapPointsData?.subways||[]).filter(s=>mapPinFilter==='all'||mapPinFilter==='subway'||(mapPinFilter==='fav'&&isSubwayFav(s.name)));
+  for(const st of subways){
+   const isSel=mapSelectedPin?.type==='subway'&&mapSelectedPin?.id===st.name;
+   const node=document.createElement('button');
+   node.type='button';
+   node.className=`vertex-map-pin sub ${isSel?'selected':''}`;
+   node.style.setProperty('--pin-c',st.color||'#0284c7');
+   node.innerHTML=`<span>${esc(st.name)}</span>`;
+   node.onclick=ev=>{ev.stopPropagation();selectMapPin({type:'subway',id:st.name,name:`${st.name}역`,meta:`${st.line} · 도보 ${st.walkMinutes}분`,lat:st.lat,lon:st.lon})};
+   addOverlay(st.lat,st.lon,node,isSel?6:4);
+  }
+
+  const buses=(mapPointsData?.buses||[]).filter(b=>mapPinFilter==='all'||mapPinFilter==='bus'||(mapPinFilter==='fav'&&isBusFav(b.stationId)));
+  for(const b of buses){
+   const isSel=mapSelectedPin?.type==='bus'&&mapSelectedPin?.id===b.stationId;
+   const node=document.createElement('button');
+   node.type='button';
+   node.className=`vertex-bus-dot ${isSel?'selected':''}`;
+   node.title=`${b.stationName} (${b.regionName})`;
+   node.onclick=ev=>{ev.stopPropagation();selectMapPin({type:'bus',id:b.stationId,name:b.stationName,meta:`${b.regionName}${b.mobileNo?` · ${b.mobileNo}`:''} · 도보 ${b.walkMinutes}분`,lat:b.lat,lon:b.lon})};
+   addOverlay(b.lat,b.lon,node,isSel?6:3);
+  }
+
+  const rt=getTrackedRouteRenderData();
+  if(rt){
+   const path=rt.stops.filter(s=>s.lat!=null&&s.lon!=null).map(s=>new window.kakao.maps.LatLng(s.lat,s.lon));
+   if(path.length>1){
+    const pl=new window.kakao.maps.Polyline({path,strokeWeight:5,strokeColor:rt.color,strokeOpacity:0.85,strokeStyle:'solid'});
+    pl.setMap(map);
+    kakaoPolylines.push(pl);
+   }
+   const bounds=new window.kakao.maps.LatLngBounds();
+   let hasBounds=false;
+   for(const s of rt.stops){
+    if(s.lat==null||s.lon==null)continue;
+    if(s.stationId===trackedBusRoute.targetStationId){
+     const tgt=document.createElement('div');
+     tgt.className='vertex-target-stop-pin';
+     tgt.textContent=`내 정류장 · ${s.stationName.split('.')[0]}`;
+     addOverlay(s.lat,s.lon,tgt,8);
+     bounds.extend(new window.kakao.maps.LatLng(s.lat,s.lon));
+     hasBounds=true;
+    }
+   }
+   for(const vb of rt.buses){
+    if(vb.lat==null||vb.lon==null)continue;
+    const isTargetBus=trackedBusRoute.targetPlateNo&&vb.plateNo&&vb.plateNo.includes(trackedBusRoute.targetPlateNo.slice(-4));
+    const busPin=document.createElement('button');
+    busPin.type='button';
+    busPin.className=`live-bus-map-pin ${isTargetBus?'is-approaching':''}`;
+    const shortPlate=vb.plateNo?vb.plateNo.slice(-4):'버스';
+    busPin.innerHTML=`<span>🚌 ${esc(shortPlate)}</span>`;
+    busPin.title=`${trackedBusRoute.routeName}번 (${vb.plateNo||'운행중'}) · ${vb.fromStationName||'이동 중'}`;
+    busPin.onclick=ev=>{ev.stopPropagation();toast(`${trackedBusRoute.routeName}번 (${vb.plateNo||'운행 중'}): ${vb.fromStationName||'노선 운행 중'}${vb.toStationName?` → ${vb.toStationName}`:''}`)};
+    addOverlay(vb.lat,vb.lon,busPin,isTargetBus?10:9);
+    if(isTargetBus||rt.buses.length<=5){
+     bounds.extend(new window.kakao.maps.LatLng(vb.lat,vb.lon));
+     hasBounds=true;
+    }
+   }
+   if(hasBounds&&!trackedBusRoute._fitted){
+    trackedBusRoute._fitted=true;
+    try{map.setBounds(bounds)}catch{}
+   }
+  }
+  setTimeout(()=>{try{kakaoMapInstance?.relayout?.()}catch{}},80);
+  return true;
+ }catch{
+  return false;
+ }
+}
+
+function syncTransitMap(){
+ if(page!=='transport')return;
+ const el=$('transitMapCanvas');
+ if(!el)return;
+ destroyTransitMap();
+
+ const centerLat=mapSelectedPin?.lat||mapPointsData?.center?.lat||state.profile.homeLat||state.profile.weatherLat||37.5665;
+ const centerLon=mapSelectedPin?.lon||mapPointsData?.center?.lon||state.profile.homeLon||state.profile.weatherLon||126.9780;
+
+ if(mapEngine!=='osm'&&kakaoSdkState==='ready'&&typeof window!=='undefined'&&window.kakao?.maps?.Map){
+  el.classList.remove('needs-dark-filter');
+  if(syncKakaoTransitMap(el,centerLat,centerLon))return;
+ }
+
+ if(typeof L==='undefined')return;
+ const isDark=state?.settings?.theme==='dark';
+ el.classList.toggle('needs-dark-filter',isDark||mapTileStyle==='esri');
+ try{
+  leafletMap=L.map(el,{zoomControl:true,scrollWheelZoom:true}).setView([centerLat,centerLon],mapZoom||13);
+  let activeTileLayer=createTransitTileLayer(mapTileStyle,false);
+  let tileErrCount=0;
+  let switchedFallback=false;
+  activeTileLayer.on('tileerror',()=>{
+   tileErrCount++;
+   if(tileErrCount>=4&&!switchedFallback&&leafletMap){
+    switchedFallback=true;
+    el.classList.add('needs-dark-filter');
+    try{leafletMap.removeLayer(activeTileLayer)}catch{}
+    activeTileLayer=createTransitTileLayer('esri',true).addTo(leafletMap);
+   }
+  });
+  activeTileLayer.addTo(leafletMap);
+  leafletLayer=L.layerGroup().addTo(leafletMap);
+  leafletMap.on('zoomend',()=>{if(leafletMap)mapZoom=leafletMap.getZoom()});
+  leafletMap.on('click',ev=>{
+   if(!ev?.latlng)return;
+   fetchMapPoints({lat:Number(ev.latlng.lat.toFixed(5)),lon:Number(ev.latlng.lng.toFixed(5)),label:'지도 선택 지점'});
+  });
+
+  if(mapPointsData?.center){
+   const c=mapPointsData.center;
+   L.circle([c.lat,c.lon],{radius:900,color:'#0284c7',weight:1.5,dashArray:'5 5',fillColor:'#0284c7',fillOpacity:0.06}).addTo(leafletLayer);
+   L.circleMarker([c.lat,c.lon],{radius:6,color:'#ffffff',weight:2,fillColor:'#0f172a',fillOpacity:1}).bindTooltip(c.label||'기준 위치').addTo(leafletLayer);
+  }
+
+  const subways=(mapPointsData?.subways||[]).filter(s=>mapPinFilter==='all'||mapPinFilter==='subway'||(mapPinFilter==='fav'&&isSubwayFav(s.name)));
+  for(const st of subways){
+   const isSel=mapSelectedPin?.type==='subway'&&mapSelectedPin?.id===st.name;
+   const icon=L.divIcon({
+    className:'vertex-map-pin-wrap',
+    html:`<div class="vertex-map-pin sub ${isSel?'selected':''}" style="--pin-c:${st.color||'#0284c7'}"><span>${esc(st.name)}</span></div>`,
+    iconSize:[0,0],iconAnchor:[0,12]
+   });
+   const m=L.marker([st.lat,st.lon],{icon}).addTo(leafletLayer);
+   m.bindTooltip(`${st.name}역 (${st.line})`);
+   m.on('click',ev=>{
+    L.DomEvent.stopPropagation(ev);
+    selectMapPin({type:'subway',id:st.name,name:`${st.name}역`,meta:`${st.line} · 도보 ${st.walkMinutes}분`,lat:st.lat,lon:st.lon});
+   });
+  }
+
+  const buses=(mapPointsData?.buses||[]).filter(b=>mapPinFilter==='all'||mapPinFilter==='bus'||(mapPinFilter==='fav'&&isBusFav(b.stationId)));
+  for(const b of buses){
+   const isSel=mapSelectedPin?.type==='bus'&&mapSelectedPin?.id===b.stationId;
+   const m=L.circleMarker([b.lat,b.lon],{
+    radius:isSel?10:7,
+    color:isSel?'#f59e0b':'#ffffff',
+    weight:isSel?3:2,
+    fillColor:'#0284c7',
+    fillOpacity:0.95
+   }).addTo(leafletLayer);
+   m.bindTooltip(`${b.stationName} (${b.regionName})`);
+   m.on('click',ev=>{
+    L.DomEvent.stopPropagation(ev);
+    selectMapPin({type:'bus',id:b.stationId,name:b.stationName,meta:`${b.regionName}${b.mobileNo?` · ${b.mobileNo}`:''} · 도보 ${b.walkMinutes}분`,lat:b.lat,lon:b.lon});
+   });
+  }
+
+  const rt=getTrackedRouteRenderData();
+  if(rt){
+   const latLngs=rt.stops.filter(s=>s.lat!=null&&s.lon!=null).map(s=>[s.lat,s.lon]);
+   if(latLngs.length>1){
+    L.polyline(latLngs,{color:rt.color,weight:5,opacity:0.85,lineJoin:'round'}).addTo(leafletLayer);
+   }
+   const fitCoords=[];
+   for(const s of rt.stops){
+    if(s.lat==null||s.lon==null)continue;
+    const isTarget=s.stationId===trackedBusRoute.targetStationId;
+    if(isTarget){
+     const tgtIcon=L.divIcon({
+      className:'vertex-map-pin-wrap',
+      html:`<div class="vertex-target-stop-pin">★ 내 정류장 · ${esc(s.stationName.split('.')[0])}</div>`,
+      iconSize:[0,0],iconAnchor:[0,14]
+     });
+     L.marker([s.lat,s.lon],{icon:tgtIcon,zIndexOffset:650}).addTo(leafletLayer);
+     fitCoords.push([s.lat,s.lon]);
+    }else{
+     L.circleMarker([s.lat,s.lon],{
+      radius:4,color:rt.color,weight:2,fillColor:'#ffffff',fillOpacity:1
+     }).bindTooltip(`${s.seq}. ${s.stationName}`).addTo(leafletLayer);
+    }
+   }
+   for(const vb of rt.buses){
+    if(vb.lat==null||vb.lon==null)continue;
+    const isTargetBus=trackedBusRoute.targetPlateNo&&vb.plateNo&&vb.plateNo.includes(trackedBusRoute.targetPlateNo.slice(-4));
+    const shortPlate=vb.plateNo?vb.plateNo.slice(-4):'버스';
+    const busIcon=L.divIcon({
+     className:'vertex-map-pin-wrap',
+     html:`<div class="live-bus-map-pin ${isTargetBus?'is-approaching':''}"><span>🚌 ${esc(shortPlate)}</span></div>`,
+     iconSize:[0,0],iconAnchor:[0,12]
+    });
+    const bm=L.marker([vb.lat,vb.lon],{icon:busIcon,zIndexOffset:isTargetBus?900:800}).addTo(leafletLayer);
+    bm.bindTooltip(`${trackedBusRoute.routeName}번 (${vb.plateNo||'운행 중'}) · ${vb.fromStationName||'노선 운행 중'}${vb.toStationName?` → ${vb.toStationName}`:''}${vb.densityLabel?` (${vb.densityLabel})`:''}`);
+    bm.on('click',ev=>{
+     L.DomEvent.stopPropagation(ev);
+     toast(`${trackedBusRoute.routeName}번 (${vb.plateNo||'운행 중'}): ${vb.fromStationName||'운행 중'}${vb.toStationName?` → ${vb.toStationName}`:''}`);
+    });
+    if(isTargetBus||rt.buses.length<=5)fitCoords.push([vb.lat,vb.lon]);
+   }
+   if(fitCoords.length>=2&&!trackedBusRoute._fitted){
+    trackedBusRoute._fitted=true;
+    try{leafletMap.fitBounds(fitCoords,{padding:[36,36],maxZoom:15})}catch{}
+   }
+  }
+
+  if(typeof requestAnimationFrame==='function'){
+   requestAnimationFrame(()=>{try{leafletMap?.invalidateSize?.(false)}catch{}});
+  }
+  setTimeout(()=>{try{leafletMap?.invalidateSize?.(false)}catch{}},90);
+ }catch{}
 }
 
 async function fetchNearbyTransit({useGps=false,address='',useSavedOrWeather=false}={}){
@@ -1644,7 +2527,7 @@ function topHtml(){
       </div>
       <div class="hero-briefing-item ${b.departures.some(d=>d.diffMin<=15)?'has-urgent':''}">
        <strong>실시간 출발 · 지각 방지</strong>
-       ${b.departures.length?b.departures.slice(0,2).map(d=>`<div class="hero-dep-line ${d.diffMin<=15?'is-urgent':''}"><span class="status-text ${d.tone}">${esc(d.statusLabel)}</span><small>${esc(d.title)} (${esc(d.targetTime)} · ${d.travelMinutes}분)</small></div>`).join(''):'<p>일정에 장소를 등록하면 출발 카운트다운이 떠요.</p>'}
+       ${b.departures.length?`<div class="hero-dep-gauge-wrap">${renderGaugeSvg({baseSec:b.departures[0].diffMin>0?b.departures[0].diffMin*60:0,fetchedAt:Date.now(),horizonSec:3600,size:46,staticLabel:b.departures[0].diffMin<0?'지각':''})}<div>${b.departures.slice(0,2).map(d=>`<div class="hero-dep-line ${d.diffMin<=15?'is-urgent':''}"><span class="status-text ${d.tone}">${esc(d.statusLabel)}</span><small>${esc(d.title)} (${esc(d.targetTime)} · ${d.travelMinutes}분)</small></div>`).join('')}</div></div>`:'<p>일정에 장소를 등록하면 출발 카운트다운이 떠요.</p>'}
       </div>
      </div>
     </div>
@@ -1745,13 +2628,41 @@ function transitCard(){
  const p=state.profile;
  const mins=Number(p.routeMinutes)||0;
  const risk=commuteRiskStatus();
+ const favs=state.transitFavorites||[];
+ const deps=computeDepartureAlerts();
+ const fastBus=transitArrivals.find(b=>b._baseSec!=null);
+ const fastSub=subwayArrivals.filter(b=>b._baseSec!=null).sort((a,b)=>a._baseSec-b._baseSec)[0];
+ const gaugeTarget=fastBus
+  ?{baseSec:fastBus._baseSec,fetchedAt:busFetchedAt,horizonSec:900,title:`${fastBus.routeName}번 · ${transitActiveStation?.stationName?.split('·')[0]||''}`,sub:fastBus.routeDestName||''}
+  :fastSub
+  ?{baseSec:fastSub._baseSec,fetchedAt:subwayFetchedAt,horizonSec:600,title:`${subwayActiveStation}역 ${fastSub.lineName}`,sub:fastSub.bstatnNm?`${fastSub.bstatnNm}행`:fastSub.arvlMsg2}
+  :deps[0]
+  ?{baseSec:deps[0].diffMin>0?deps[0].diffMin*60:0,fetchedAt:Date.now(),horizonSec:3600,title:`${deps[0].title} 출발`,sub:deps[0].statusLabel,staticLabel:deps[0].diffMin<0?'지각':''}
+  :null;
  return `<section class="card card-padded">
-  ${section('통학 · 이동','transport','실시간 교통 보기','transit','indigo')}
+  ${section('통학 · 실시간 교통','transport','지도 · 전체 보기','transit','indigo')}
   <div class="commute-highlight">
-   <div><span>${esc(p.departure)} → ${esc(p.destination)}</span><br><strong>${mins>0?`${mins}분 소요`:'소요시간 미설정'}</strong></div>
+   <div style="display:flex;align-items:center;gap:12px;min-width:0">
+    ${gaugeTarget?renderGaugeSvg({baseSec:gaugeTarget.baseSec,fetchedAt:gaugeTarget.fetchedAt,horizonSec:gaugeTarget.horizonSec,size:52,staticLabel:gaugeTarget.staticLabel||''}):''}
+    <div style="min-width:0">
+     <span>${esc(p.departure)} → ${esc(p.destination)}</span><br>
+     <strong>${gaugeTarget?esc(gaugeTarget.title):(mins>0?`${mins}분 소요`:'소요시간 미설정')}</strong>
+     ${gaugeTarget?.sub?`<div class="meta-inline">${esc(gaugeTarget.sub)}</div>`:''}
+    </div>
+   </div>
    <span class="status-text ${risk.tone}">${esc(risk.label)}</span>
   </div>
-  <div class="commute-line">목표 도착 ${esc(p.targetArrival||'08:30')} 기준 · 경기도 버스 · 서울 지하철 실시간 조회 지원</div>
+  ${favs.length?`<div class="suggestions compact" style="margin-top:10px">
+   ${favs.slice(0,4).map(f=>{
+    const isBus=/^\d{8,10}$/.test(String(f.code||''));
+    const isSub=f.kind==='지하철';
+    const liveKey=isBus?`bus:${f.code}`:isSub?`sub:${String(f.name||'').replace(/역$/,'')}`:'';
+    const live=liveKey?favLiveMap[liveKey]:null;
+    const rem=live?getLiveRemainingSec(live.baseSec,live.fetchedAt):null;
+    return `<button ${isBus?`data-action="busArrival" data-id="${esc(f.code)}" data-name="${esc(f.name)}" data-home-jump="1"`:isSub?`data-action="subwayArrival" data-name="${esc(f.name)}" data-home-jump="1"`:'data-page="transport"'}>${esc(f.name.split('·')[0].trim())}${rem!=null?` · ${formatCountdownShort(rem)}`:''}</button>`;
+   }).join('')}
+  </div>`:''}
+  <div class="commute-line">목표 도착 ${esc(p.targetArrival||'08:30')} 기준 · 경기도 버스 · 서울 지하철 지도 &amp; 실시간 조회</div>
  </section>`;
 }
 
@@ -1866,6 +2777,7 @@ function school(){
  </div>
  <div class="toolbar">
   <button class="btn primary" data-action="editProfile">학교·급식·알레르기 설정</button>
+  ${(state.profile.school||state.profile.destination)?`<button class="btn" data-action="openSchoolTransit">등교 교통·지도</button>`:''}
   ${safeUrl?`<a class="btn" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">학교 홈페이지 ↗</a>`:''}
   <span class="subtle">${esc(state.profile.school||'학교 미등록')} ${state.profile.grade?`${esc(state.profile.grade)}학년`:''} ${state.profile.classroom?`${esc(state.profile.classroom)}반`:''}</span>
  </div>
@@ -2026,6 +2938,163 @@ function renderWeatherFull(days){
 }
 
 // ---------- Transport Page ----------
+function isSubwayFav(name){
+ const clean=String(name||'').trim().replace(/역$/,'');
+ return (state.transitFavorites||[]).some(f=>f.kind==='지하철'&&String(f.name||'').replace(/역$/,'')===clean);
+}
+
+function isBusFav(stationId){
+ return (state.transitFavorites||[]).some(f=>String(f.code||'')===String(stationId));
+}
+
+function renderSubwayCardHtml(b){
+ const baseSec=b._baseSec??(Number(b.barvlDt)>0?Number(b.barvlDt):(/당역|도착|진입/.test(b.arvlMsg2||'')?25:/전역/.test(b.arvlMsg2||'')?100:null));
+ const isExp=b.btrainSttus&&b.btrainSttus!=='일반';
+ const watchKey=`sub:${subwayActiveStation}:${b.subwayId}:${b.updnLine||''}:${b.bstatnNm||''}`;
+ const isWatching=watchedArrival?.key===watchKey;
+ const inlineNotes=[];
+ inlineNotes.push(esc(b.arvlMsg3||'위치 정보 수신 중'));
+ if(b.trainLineNm&&b.bstatnNm&&!b.trainLineNm.startsWith(b.bstatnNm))inlineNotes.push(esc(b.trainLineNm.split('-')[0].trim()));
+ return `<div class="subway-train-row">
+  <div class="subway-train-left">
+   <span class="subway-line-tag sub-${esc(b.subwayId)}">${esc(b.lineName)}</span>
+   <div class="subway-train-meta">
+    <strong>${esc(b.bstatnNm?`${b.bstatnNm}행`:(b.trainLineNm||'열차'))}${isExp?` · <span class="meta-tag-express">${esc(b.btrainSttus)}</span>`:''}${b.lstcarAt?` · <span class="meta-tag-last">막차</span>`:''}</strong>
+    <p>${inlineNotes.join(' · ')}${b.arvlMsg2?` · ${esc(b.arvlMsg2)}`:''}</p>
+   </div>
+  </div>
+  <div class="subway-train-eta">
+   ${baseSec!=null?`<button class="watch-bell-btn ${isWatching?'active':''}" data-action="watchArrival" data-watch-key="${esc(watchKey)}" data-label="${esc(`${subwayActiveStation}역 ${b.lineName}`)}" data-base="${baseSec}" data-fetched="${subwayFetchedAt}" title="도착 2분 전 알림">${isWatching?'알림중':'2분알림'}</button>`:''}
+   ${renderGaugeSvg({baseSec,fetchedAt:subwayFetchedAt,horizonSec:600,size:46,staticLabel:baseSec==null?esc(b.arvlMsg2||'대기'):''})}
+  </div>
+ </div>`;
+}
+
+function renderMapInspectorArrivalsHtml(){
+ if(!mapSelectedPin)return '<div class="meta-inline">지도 위의 지하철역이나 버스 정류장 핀을 선택하면 이곳에 실시간 도착 게이지가 표시됩니다.</div>';
+ if(mapSelectedPin.type==='subway'){
+  if(subwayLoading)return '<div class="skeleton-stack"><div class="skeleton-row"></div><div class="skeleton-row"></div></div>';
+  const rows=subwayArrivals.slice(0,4);
+  if(!rows.length)return '<div class="meta-inline">현재 도착 예정 열차 정보가 없습니다. 아래에서 다른 역을 선택해 보세요.</div>';
+  return rows.map(b=>{
+   const baseSec=b._baseSec??(Number(b.barvlDt)>0?Number(b.barvlDt):null);
+   return `<div class="inspector-arr-row">
+    <div style="min-width:0">
+     <div style="display:flex;align-items:center;gap:6px"><span class="subway-line-tag sub-${esc(b.subwayId)}">${esc(b.lineName)}</span><strong style="font-size:13px">${esc(b.bstatnNm?`${b.bstatnNm}행`:b.trainLineNm||'열차')}</strong></div>
+     <div class="meta-inline">${esc(b.arvlMsg3||b.arvlMsg2||'운행 중')}</div>
+    </div>
+    ${renderGaugeSvg({baseSec,fetchedAt:subwayFetchedAt,horizonSec:600,size:44,staticLabel:baseSec==null?esc(b.arvlMsg2||'대기'):''})}
+   </div>`;
+  }).join('');
+ }
+ if(transitLoading)return '<div class="skeleton-stack"><div class="skeleton-row"></div><div class="skeleton-row"></div></div>';
+ const rows=transitArrivals.slice(0,4);
+ if(!rows.length)return '<div class="meta-inline">현재 도착 예정 버스가 없거나 조회 중입니다.</div>';
+ return rows.map(b=>{
+  const badge=busRouteBadgeInfo(b);
+  const baseSec=b._baseSec??(b.predictTime1!=null?(Number(b.predictTime1)<=1?45:Number(b.predictTime1)*60):null);
+  const isTracked=trackedBusRoute?.routeId===String(b.routeId||'');
+  return `<div class="inspector-arr-row ${isTracked?'is-tracked':''}">
+   <div style="min-width:0">
+    <div style="display:flex;align-items:center;gap:6px"><span class="bus-route-code ${badge.cls}">${esc(b.routeName)}</span><strong style="font-size:13px">${esc(b.routeDestName||'종점 방면')}</strong></div>
+    <div class="meta-inline">${b.locationNo1!=null?`${b.locationNo1}번째 전${b.stationNm1?` (${esc(b.stationNm1)})`:''}`:'대기 중'}${b.remainSeatCnt1!=null?` · 빈좌석 ${b.remainSeatCnt1}석`:''}</div>
+   </div>
+   <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+    ${b.routeId?`<button class="small-btn ${isTracked?'active-toggle':''}" data-action="trackBusRoute" data-route-id="${esc(b.routeId)}" data-route-name="${esc(b.routeName)}" data-route-type="${esc(b.routeTypeCd||'')}" data-dest="${esc(b.routeDestName||'')}" data-plate="${esc(b.plateNo1||'')}" data-station-id="${esc(mapSelectedPin?.id||'')}" data-station-name="${esc(mapSelectedPin?.name||'')}" title="어디 정류장쯤 있는지 실시간 노선 보기">${isTracked?'추적중':'위치'}</button>`:''}
+    ${renderGaugeSvg({baseSec,fetchedAt:busFetchedAt,horizonSec:900,size:44})}
+   </div>
+  </div>`;
+ }).join('');
+}
+
+function renderBusRouteTrackerCard(){
+ if(!trackedBusRoute)return '';
+ const d=trackedBusRoute.data;
+ const badge=busRouteBadgeInfo({routeTypeCd:trackedBusRoute.routeTypeCd,routeName:trackedBusRoute.routeName});
+ const rt=getTrackedRouteRenderData();
+ const stops=rt?.stops||[];
+ const buses=rt?.buses||[];
+ const targetIdx=rt?.targetIdx??-1;
+ const busesByStopId=new Map();
+ for(const vb of buses){
+  const k=vb.fromStationId||vb.toStationId;
+  if(!k)continue;
+  const list=busesByStopId.get(k)||[];
+  list.push(vb);
+  busesByStopId.set(k,list);
+ }
+ let closestUpstream=null;
+ if(targetIdx>=0){
+  closestUpstream=buses
+   .filter(vb=>vb.stopIndex>=0&&vb.stopIndex<=targetIdx)
+   .sort((a,b)=>b.stopIndex-a.stopIndex)[0]||null;
+ }else if(buses[0]){
+  closestUpstream=buses[0];
+ }
+ const stopsAway=closestUpstream&&targetIdx>=0?(targetIdx-closestUpstream.stopIndex):null;
+
+ return `<section class="card card-padded wide bus-route-tracker-card" id="busRouteTrackerCard">
+  <div class="card-title">
+   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+    <span class="bus-route-code ${badge.cls}">${esc(trackedBusRoute.routeName||'노선')}</span>
+    <div>
+     <strong style="font-size:15px">${esc(trackedBusRoute.routeName)}번 실시간 버스 위치 · 노선도</strong>
+     <div class="meta-inline">${d?.route?.region?`${esc(d.route.region)} · `:''}${d?.route?.companyNm?`${esc(d.route.companyNm)} · `:''}${d?.route?.npeekAlloc?`배차 ${esc(d.route.npeekAlloc)}분 · `:''}운행 중 ${buses.length}대${trackedBusRoute.fetchedAt?` · 12초 자동갱신`:''}</div>
+    </div>
+   </div>
+   <div style="display:flex;gap:6px;flex-wrap:wrap">
+    ${targetIdx>=0?`<button class="small-btn" data-action="scrollToTrackedTarget">내 정류장으로</button>`:''}
+    <button class="small-btn" data-action="refreshTrackedBusRoute" ${trackedBusRoute.loading?'disabled':''}>${trackedBusRoute.loading?'갱신 중…':'위치 새로고침'}</button>
+    <button class="small-btn danger-text" data-action="closeTrackedBusRoute">닫기</button>
+   </div>
+  </div>
+
+  ${trackedBusRoute.error?`<p class="subtle danger-text">${esc(trackedBusRoute.error)}</p>`:''}
+  ${trackedBusRoute.loading&&!d?'<div class="skeleton-stack"><div class="skeleton-row"></div><div class="skeleton-row"></div><div class="skeleton-row"></div></div>':d?`
+   ${closestUpstream?`<div class="tracker-approaching-banner">
+    <span class="tracker-bus-emoji" aria-hidden="true">🚌</span>
+    <div style="min-width:0">
+     <strong>${stopsAway!=null?(stopsAway===0?'내 정류장 바로 진입 중!':`내 정류장까지 ${stopsAway}정거장 전`):'노선 운행 중인 버스'}</strong>
+     <div class="meta-inline">${esc(closestUpstream.plateNo||'차량')} · 현재 <b>${esc(closestUpstream.fromStationName||'이동 중')}</b>${closestUpstream.toStationName?` → ${esc(closestUpstream.toStationName)} 구간`:''}${closestUpstream.densityLabel?` · 혼잡도 ${esc(closestUpstream.densityLabel)}`:''}${closestUpstream.remainSeatCnt!=null?` · 빈좌석 ${closestUpstream.remainSeatCnt}석`:''}</div>
+    </div>
+   </div>`:''}
+
+   <div class="tracker-dir-bar">
+    <div class="day-tabs" style="margin:0">
+     <button data-action="trackedBusDir" data-dir="up" class="${rt.dir==='up'?'active':''}">상행 / 기점방면 (${(d.upStops||[]).length}개 정류장)</button>
+     <button data-action="trackedBusDir" data-dir="down" class="${rt.dir==='down'?'active':''}">하행 / 회차방면 (${(d.downStops||[]).length}개 정류장)</button>
+    </div>
+    ${d.route?.upFirstTime?`<span class="meta-inline">첫차 ${esc(d.route.upFirstTime)} · 막차 ${esc(d.route.upLastTime||d.route.downLastTime||'-')}</span>`:''}
+   </div>
+
+   <div class="route-timeline" style="--route-c:${rt.color}">
+    ${stops.length?stops.map((st,idx)=>{
+     const isTarget=st.stationId===trackedBusRoute.targetStationId;
+     const hereBuses=busesByStopId.get(st.stationId)||[];
+     const isPassed=targetIdx>=0&&idx<targetIdx;
+     return `<div class="route-stop-row ${isTarget?'is-target':''} ${hereBuses.length?'has-bus':''} ${isPassed?'is-passed':''}">
+      <div class="route-spine" aria-hidden="true">
+       <span class="route-node ${isTarget?'target':''} ${hereBuses.length?'bus':''}"></span>
+      </div>
+      <div class="route-stop-content">
+       <button class="route-stop-btn" data-action="focusTrackedStop" data-station-id="${esc(st.stationId)}" data-station-name="${esc(st.stationName)}" data-lat="${st.lat||''}" data-lon="${st.lon||''}">
+        <span class="route-stop-title">${esc(st.stationName)}${isTarget?' <em class="target-stop-tag">내 정류장</em>':''}</span>
+        <small class="route-stop-sub">${st.seq}번째${st.mobileNo?` · ${esc(st.mobileNo)}`:''}${st.region?` · ${esc(st.region)}`:''}</small>
+       </button>
+       ${hereBuses.length?`<div class="route-live-buses">
+        ${hereBuses.map(vb=>{
+         const isMyBus=trackedBusRoute.targetPlateNo&&vb.plateNo&&vb.plateNo.includes(trackedBusRoute.targetPlateNo.slice(-4));
+         return `<span class="live-bus-pill ${isMyBus?'is-approaching':''}">🚌 ${esc(vb.plateNo||'운행중')}${vb.lowPlate?' · 저상':''}${vb.densityLabel?` · ${esc(vb.densityLabel)}`:''}${vb.remainSeatCnt!=null?` · ${vb.remainSeatCnt}석`:''}${vb.toStationName?` → ${esc(vb.toStationName.split('.')[0])} 방면`:''}</span>`;
+        }).join('')}
+       </div>`:''}
+      </div>
+     </div>`;
+    }).join(''):'<div class="empty">이 방향의 정류장 목록이 없습니다.</div>'}
+   </div>
+  `:''}
+ </section>`;
+}
+
 function transport(){
  const p=state.profile;
  const mins=Number(p.routeMinutes)||0;
@@ -2033,13 +3102,189 @@ function transport(){
  const routes=state.routes||[];
  const favs=state.transitFavorites||[];
  const departures=computeDepartureAlerts();
+ const recent=loadTransitRecent();
+ const showAll=transportPanel==='all';
+ const showMap=showAll||transportPanel==='map';
+ const showNearby=showAll||transportPanel==='nearby';
+ const showBus=showAll||transportPanel==='bus';
+ const showSubway=showAll||transportPanel==='subway';
+ const showRoute=showAll||transportPanel==='route';
+ const busFavActive=transitActiveStation&&isBusFav(transitActiveStation.stationId);
+ const subFavActive=subwayActiveStation&&isSubwayFav(subwayActiveStation);
+
+ const fastestBus=transitArrivals.filter(b=>b._baseSec!=null).sort((a,b)=>a._baseSec-b._baseSec)[0]||null;
+ const fastestSubway=subwayArrivals.filter(b=>b._baseSec!=null).sort((a,b)=>a._baseSec-b._baseSec)[0]||null;
+ const nextDep=departures[0]||null;
+
+ const subwayLines=[];
+ for(const a of subwayArrivals){
+  if(a.lineName&&!subwayLines.some(x=>x.name===a.lineName))subwayLines.push({name:a.lineName,id:a.subwayId});
+ }
+ const effectiveSubFilter=subwayLines.some(x=>x.name===subwayLineFilter)?subwayLineFilter:'전체';
+ const filteredSubways=effectiveSubFilter==='전체'?subwayArrivals:subwayArrivals.filter(a=>a.lineName===effectiveSubFilter);
+ const upTrains=filteredSubways.filter(a=>/상행|내선/.test(a.updnLine||''));
+ const downTrains=filteredSubways.filter(a=>!/상행|내선/.test(a.updnLine||''));
+
+ const quickDestCandidates=[
+  p.school,
+  p.destination,
+  ...routes.map(r=>r.destination),
+  '강남역','홍대입구','서울역'
+ ].map(x=>String(x||'').trim()).filter((v,i,arr)=>v&&arr.indexOf(v)===i).slice(0,6);
+
+ const mapSubways=(mapPointsData?.subways||[]).filter(s=>mapPinFilter==='all'||mapPinFilter==='subway'||(mapPinFilter==='fav'&&isSubwayFav(s.name)));
+ const mapBuses=(mapPointsData?.buses||[]).filter(b=>mapPinFilter==='all'||mapPinFilter==='bus'||(mapPinFilter==='fav'&&isBusFav(b.stationId)));
+ const mapCombinedPins=[
+  ...mapSubways.map(s=>({type:'subway',id:s.name,name:`${s.name}역`,meta:`${s.line} · ${s.distanceMeters}m`,lat:s.lat,lon:s.lon,dist:s.distanceMeters,color:s.color,fav:isSubwayFav(s.name)})),
+  ...mapBuses.map(b=>({type:'bus',id:b.stationId,name:b.stationName,meta:`${b.regionName} · ${b.distanceMeters}m`,lat:b.lat,lon:b.lon,dist:b.distanceMeters,fav:isBusFav(b.stationId)}))
+ ].sort((a,b)=>a.dist-b.dist).slice(0,14);
+ const pinIsFav=mapSelectedPin?(mapSelectedPin.type==='subway'?isSubwayFav(mapSelectedPin.id):isBusFav(mapSelectedPin.id)):false;
+
+ const panels=[
+  ['all','전체 보기'],
+  ['map','지도에서 선택'],
+  ['bus','경기도 버스'],
+  ['subway','서울 지하철'],
+  ['nearby','주변 실시간'],
+  ['route','동선 · 통학']
+ ];
+
  return `<div class="page-title">
   <span class="kicker">TRANSPORT</span>
-  <h1>교통 · 주변 역·정류장 · 동선 타이머</h1>
-  <p>내 주변 지하철·버스 실시간 도착, 집→일정 장소 자동 동선 계산, 지각 방지 출발 타이머를 한눈에 확인해요.</p>
+  <h1>교통 · 실시간 도착 · 지도</h1>
+  <p>원형 카운트다운 게이지, 지도 기반 정류장·역 선택, 경기도 버스·서울 지하철 실시간 도착을 한곳에서 확인해요.</p>
  </div>
+
+ <div class="day-tabs" role="tablist" aria-label="교통 서비스 섹션">
+  ${panels.map(([k,label])=>`<button role="tab" aria-selected="${transportPanel===k?'true':'false'}" data-action="transportPanel" data-panel="${k}" class="${transportPanel===k?'active':''}">${label}</button>`).join('')}
+ </div>
+
+ <div class="live-gauge-strip" aria-label="실시간 도착 요약 게이지">
+  <div class="gauge-hero-card">
+   ${renderGaugeSvg({baseSec:fastestBus?fastestBus._baseSec:null,fetchedAt:busFetchedAt,horizonSec:900,size:66,staticLabel:fastestBus?'':'대기'})}
+   <div class="gauge-hero-meta">
+    <span class="gauge-hero-kicker">가장 빠른 버스</span>
+    <strong>${fastestBus?`${esc(fastestBus.routeName)}번 · ${esc(fastestBus.routeDestName||'운행 중')}`:'정류장을 선택하세요'}</strong>
+    <p>${fastestBus?`${esc(transitActiveStation?.stationName?.split('·')[0]||'')}${fastestBus.remainSeatCnt1!=null?` · 빈좌석 ${fastestBus.remainSeatCnt1}석`:''}`:'지도 핀 또는 정류장 검색 시 자동 카운트다운'}</p>
+   </div>
+  </div>
+  <div class="gauge-hero-card">
+   ${renderGaugeSvg({baseSec:fastestSubway?fastestSubway._baseSec:null,fetchedAt:subwayFetchedAt,horizonSec:600,size:66,staticLabel:fastestSubway?'':'대기'})}
+   <div class="gauge-hero-meta">
+    <span class="gauge-hero-kicker">가장 빠른 열차</span>
+    <strong>${fastestSubway?`${esc(subwayActiveStation)}역 ${esc(fastestSubway.lineName)}`:'지하철역을 선택하세요'}</strong>
+    <p>${fastestSubway?`${esc(fastestSubway.bstatnNm?`${fastestSubway.bstatnNm}행`:fastestSubway.updnLine||'')} · ${esc(fastestSubway.arvlMsg3||fastestSubway.arvlMsg2)}`:'지도 역 핀 또는 역명 검색 시 실시간 표시'}</p>
+   </div>
+  </div>
+  <div class="gauge-hero-card">
+   ${renderGaugeSvg({baseSec:nextDep?(nextDep.diffMin>0?nextDep.diffMin*60:0):null,fetchedAt:Date.now(),horizonSec:3600,size:66,staticLabel:nextDep?(nextDep.diffMin<0?'지각':''):(mins>0?'설정됨':'대기')})}
+   <div class="gauge-hero-meta">
+    <span class="gauge-hero-kicker">다음 출발 타이머</span>
+    <strong>${nextDep?`${esc(nextDep.title)} (${esc(nextDep.targetTime)})`:`${esc(p.departure)} → ${esc(p.destination)}`}</strong>
+    <p>${nextDep?esc(nextDep.statusLabel):esc(risk.label)}</p>
+   </div>
+  </div>
+ </div>
+
+ <div class="quick-favs-bar">
+  <div class="quick-favs-label">★ 즐겨찾기</div>
+  <div class="quick-favs-scroll">
+   ${favs.length?favs.map(f=>{
+    const isBus=/^\d{8,10}$/.test(String(f.code||''));
+    const isSub=f.kind==='지하철';
+    const isActive=(isBus&&transitActiveStation?.stationId===String(f.code))||(isSub&&subwayActiveStation===String(f.name||'').replace(/역$/,''));
+    const liveKey=isBus?`bus:${f.code}`:isSub?`sub:${String(f.name||'').replace(/역$/,'')}`:'';
+    const live=liveKey?favLiveMap[liveKey]:null;
+    const rem=live?getLiveRemainingSec(live.baseSec,live.fetchedAt):null;
+    return `<button class="quick-fav-chip ${isActive?'active':''}" ${isBus?`data-action="busArrival" data-id="${esc(f.code)}" data-name="${esc(f.name)}" data-focus="bus"`:isSub?`data-action="subwayArrival" data-name="${esc(f.name)}" data-focus="subway"`:'data-action="transportPanel" data-panel="route"'}>
+     <span class="fav-kind-dot ${isSub?'sub':'bus'}">${isSub?'역':'버스'}</span>
+     <span>${esc(f.name.split('·')[0].trim())}</span>
+     ${rem!=null?`<strong class="fav-eta-live tabular">${formatCountdownShort(rem)}</strong>`:''}
+    </button>`;
+   }).join(''):'<span class="meta-inline">역·정류장을 즐겨찾기에 추가하면 1탭으로 실시간 도착이 표시됩니다.</span>'}
+   ${favs.length?`<button class="quick-fav-chip" data-action="refreshFavs" ${favRefreshBusy?'disabled':''}>${favRefreshBusy?'갱신 중…':'전체 실시간 갱신'}</button>`:''}
+   <button class="quick-fav-chip add-btn" data-action="newTransitFav">+ 추가</button>
+  </div>
+ </div>
+
  <div class="page-layout">
-  <section class="card card-padded wide">
+  ${showMap?`<section class="card card-padded wide" id="mapSection">
+   <div class="card-title">
+    <strong><span class="ic-badge ic-sky">${iconSvg('transit')}</span>지도에서 정류장 · 지하철역 탐색 &amp; 선택</strong>
+    <div style="display:flex;gap:6px;flex-wrap:wrap">
+     <button class="small-btn" data-action="mapUseGps">내 위치(GPS)</button>
+     <button class="small-btn" data-action="mapUseHome">집 기준</button>
+     ${p.school?`<button class="small-btn" data-action="mapUseSchool">학교 (${esc(p.school)})</button>`:''}
+    </div>
+   </div>
+   <div class="map-controls-bar">
+    <div class="search-bar" style="flex:1;margin:0">
+     <input id="mapSearchInput" class="field" value="${esc(mapSearchQuery)}" placeholder="역 이름, 정류장, 장소 검색 (예: 강남역, 판교역, 수원시청, 신촌)" aria-label="지도 교통 검색">
+     <button class="btn primary" data-action="mapSearch">지도 검색</button>
+    </div>
+    <div class="map-filter-group" role="group" aria-label="지도 핀 필터">
+     ${[['all','전체'],['subway','지하철'],['bus','버스'],['fav','즐겨찾기']].map(([k,lbl])=>`<button class="small-btn ${mapPinFilter===k?'active-toggle':''}" data-action="mapPinFilter" data-filter="${k}">${lbl}</button>`).join('')}
+     ${mapConfig?.kakaoConfigured?`<button class="small-btn ${mapEngine!=='osm'&&kakaoSdkState==='ready'?'active-toggle':''}" data-action="toggleMapEngine" title="지도 엔진 전환 (카카오맵 / 기본 지도)">${mapEngine==='osm'?'지도: 기본(OSM)':kakaoSdkState==='ready'?'지도: 카카오맵':'지도: 기본(폴백)'}</button>`:''}
+     ${!(mapEngine!=='osm'&&kakaoSdkState==='ready')?`<button class="small-btn" data-action="toggleMapStyle" title="지도 배경 스타일 전환">${mapTileStyle==='carto'?'배경: 도로(OSM/CARTO)':'배경: Esri'}</button>`:''}
+    </div>
+   </div>
+   ${kakaoSdkState==='error'&&mapEngine!=='osm'&&mapConfig?.kakaoConfigured?`<div class="kakao-domain-hint">
+    <span><strong>카카오맵 대기 중:</strong> 현재 기본 지도(OSM)로 표시됩니다. 카카오맵을 켜려면 <a target="_blank" rel="noopener noreferrer" href="https://developers.kakao.com/console/app">Kakao Developers</a> → 플랫폼 → Web 도메인에 <code class="mono">${esc(globalThis.location?.origin||'')}</code> 을 등록한 뒤</span>
+    <button class="small-btn" data-action="retryKakaoSdk">다시 연결</button>
+   </div>`:''}
+   ${trackedBusRoute?`<div class="tracked-map-strip">
+    <span>🚌 <strong>${esc(trackedBusRoute.routeName)}번</strong> 노선과 실시간 차량 위치를 지도에 표시 중입니다</span>
+    <button class="small-btn" data-action="closeTrackedBusRoute">추적 해제</button>
+   </div>`:''}
+   ${mapPointsMsg?`<p class="subtle" style="margin:6px 0 10px">${esc(mapPointsMsg)}</p>`:''}
+   <div class="map-workspace">
+    <div class="map-canvas-col">
+     <div id="transitMapCanvas" class="transit-map-box" aria-label="정류장 및 지하철역 선택 지도">
+      ${typeof L==='undefined'&&kakaoSdkState!=='ready'?`<div class="map-offline-fallback">
+       <strong>오프라인 · 목록 기반 역/정류장 선택</strong>
+       <p class="subtle">지도 타일을 불러오지 못해도 오른쪽 목록에서 역·정류장을 바로 선택해 실시간 도착 정보를 조회할 수 있어요.</p>
+      </div>`:''}
+     </div>
+     <div class="map-legend-row">
+      <span>● 파란 원: 경기도 버스 정류장</span>
+      <span>■ 색상 라벨: 서울·수도권 지하철역</span>
+      ${trackedBusRoute?'<span>🚌 주황/파란 배지: 실시간 버스 차량 위치</span>':''}
+      <span>지도의 빈 곳을 클릭하면 해당 주변을 다시 탐색합니다</span>
+     </div>
+    </div>
+    <aside class="map-inspector-dock" aria-label="선택된 정류장 실시간 정보">
+     ${mapSelectedPin?`<div class="inspector-selected-head">
+      <div>
+       <span class="gauge-hero-kicker">${mapSelectedPin.type==='subway'?'지하철역 선택됨':'버스 정류장 선택됨'}</span>
+       <h3 style="margin:2px 0 4px;font-size:16px">${esc(mapSelectedPin.name)}</h3>
+       <div class="meta-inline">${esc(mapSelectedPin.meta)}</div>
+      </div>
+     </div>
+     <div class="inspector-action-row">
+      <button class="small-btn ${pinIsFav?'active-toggle':''}" data-action="toggleSelectedMapFav">${pinIsFav?'★ 즐겨찾기됨':'☆ 즐겨찾기'}</button>
+      <button class="small-btn" data-action="useSelectedMapAsFrom">출발지</button>
+      <button class="small-btn" data-action="useSelectedMapAsTo">목적지 동선</button>
+      <a class="small-btn" target="_blank" rel="noopener noreferrer" href="https://map.naver.com/p/search/${encodeURIComponent(mapSelectedPin.name)}">지도앱 ↗</a>
+     </div>
+     <div class="inspector-arrivals-box">${renderMapInspectorArrivalsHtml()}</div>`:''}
+     <div class="map-pin-list">
+      <div class="map-pin-list-head">주변 핀 빠른 선택 (${mapCombinedPins.length})</div>
+      ${mapPointsLoading?'<div class="skeleton-stack"><div class="skeleton-row"></div><div class="skeleton-row"></div></div>':mapCombinedPins.length?mapCombinedPins.map(pin=>{
+       const active=mapSelectedPin?.type===pin.type&&mapSelectedPin?.id===pin.id;
+       return `<button class="map-pin-list-item ${active?'active':''}" data-action="selectMapPinBtn" data-type="${pin.type}" data-id="${esc(pin.id)}" data-name="${esc(pin.name)}" data-meta="${esc(pin.meta)}" data-lat="${pin.lat}" data-lon="${pin.lon}">
+        <span class="fav-kind-dot ${pin.type==='subway'?'sub':'bus'}">${pin.type==='subway'?'역':'버스'}</span>
+        <span class="map-pin-list-body"><strong>${esc(pin.name)}</strong><small>${esc(pin.meta)}</small></span>
+        ${pin.fav?'<span class="fav-mark">★</span>':''}
+       </button>`;
+      }).join(''):'<div class="meta-inline" style="padding:8px">표시할 핀이 없습니다. 다른 필터나 검색어를 선택해 주세요.</div>'}
+     </div>
+    </aside>
+   </div>
+  </section>`:''}
+
+  ${(showMap||showBus||showAll)?renderBusRouteTrackerCard():''}
+
+  ${showNearby?`<section class="card card-padded wide" id="nearbySection">
    <div class="card-title">
     <strong><span class="ic-badge ic-indigo">${iconSvg('transit')}</span>내 주변 지하철역 · 버스 정류장 실시간 도착</strong>
     <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -2051,39 +3296,154 @@ function transport(){
     <input id="nearbyAddressInput" class="field" placeholder="특정 지역/역 주변 보기 (예: 강남역, 홍대입구, 수원시청)" aria-label="주변 역 조회 위치">
     <button class="btn primary" data-action="nearbyByAddress">주변 조회</button>
    </div>
-   ${nearbyTransitMsg?`<p class="subtle" style="margin:0 0 8px">${esc(nearbyTransitMsg)}</p>`:''}
-   ${nearbyTransitLoading?'<div class="empty">주변 지하철역과 정류장 실시간 도착 정보를 조회하는 중…</div>':nearbyTransitData?`<div class="nearby-grid">
+   ${nearbyTransitMsg?`<p class="subtle" style="margin:0 0 10px">${esc(nearbyTransitMsg)}</p>`:''}
+   ${nearbyTransitLoading?'<div class="skeleton-stack"><div class="skeleton-row"></div><div class="skeleton-row"></div><div class="skeleton-row"></div></div>':nearbyTransitData?`<div class="nearby-grid">
     <div>
-     <strong style="font-size:13px;display:block;margin-bottom:8px">가까운 지하철역 실시간 열차</strong>
-     ${(nearbyTransitData.nearbySubways||[]).map(st=>`<div class="nearby-station-card" style="margin-bottom:10px">
-      <div class="nearby-station-head">
-       <div><strong>${esc(st.name)}역</strong> <span class="meta-inline">${st.distanceMeters}m · 도보 ${st.walkMinutes}분</span></div>
-       <button class="small-btn" data-action="subwayArrival" data-name="${esc(st.name)}">전체 열차</button>
-      </div>
-      <div class="meta-inline" style="margin-bottom:6px">${esc(st.line)}</div>
-      ${st.arrivals?.length?st.arrivals.slice(0,4).map(a=>`<div style="display:flex;justify-content:space-between;font-size:12px;padding:4px 0;border-top:1px solid var(--border)">
-       <span><strong>${esc(a.lineName)}</strong> ${esc(a.trainLineNm||`${a.bstatnNm}행`)}</span>
-       <span class="bus-eta-text ${(a.barvlDt>0&&a.barvlDt<=180)||/도착|진입|전역/.test(a.arvlMsg2)?'soon':''}">${esc(a.arvlMsg2)}</span>
-      </div>`).join(''):'<div class="meta-inline">아래 전체 열차 버튼을 누르면 상세 도착이 표시됩니다.</div>'}
-     </div>`).join('')}
+     <div class="nearby-col-head">가까운 지하철역 실시간 열차</div>
+     ${(nearbyTransitData.nearbySubways||[]).map(st=>{
+      const saved=isSubwayFav(st.name);
+      return `<div class="nearby-station-card">
+       <div class="nearby-station-head">
+        <div><strong>${esc(st.name)}역</strong> <span class="meta-inline">${st.distanceMeters}m · 도보 ${st.walkMinutes}분</span></div>
+        <div class="nearby-card-actions">
+         <button class="fav-star-btn ${saved?'active':''}" data-action="addSubwayFav" data-name="${esc(st.name)}" title="즐겨찾기 토글" aria-label="${esc(st.name)}역 즐겨찾기">${saved?'★':'☆'}</button>
+         <button class="small-btn" data-action="subwayArrival" data-name="${esc(st.name)}" data-focus="subway">전체 열차</button>
+        </div>
+       </div>
+       <div class="meta-inline" style="margin-bottom:6px">${esc(st.line)}</div>
+       ${st.arrivals?.length?st.arrivals.slice(0,4).map(a=>`<div class="nearby-mini-row">
+        <span><strong>${esc(a.lineName)}</strong> ${esc(a.bstatnNm?`${a.bstatnNm}행`:(a.trainLineNm||''))}</span>
+        <span class="bus-eta-text ${(a.barvlDt>0&&a.barvlDt<=180)||/도착|진입|전역/.test(a.arvlMsg2)?'soon':''}">${esc(a.arvlMsg2)}</span>
+       </div>`).join(''):'<div class="meta-inline">전체 열차 버튼을 누르면 상세 도착이 표시됩니다.</div>'}
+      </div>`;
+     }).join('')}
     </div>
     <div>
-     <strong style="font-size:13px;display:block;margin-bottom:8px">가까운 주요 버스 정류장 실시간 도착</strong>
-     ${(nearbyTransitData.nearbyBuses||[]).map(st=>`<div class="nearby-station-card" style="margin-bottom:10px">
-      <div class="nearby-station-head">
-       <div><strong>${esc(st.stationName.split('·')[0].trim())}</strong> <span class="meta-inline">${st.distanceMeters>=1000?`${(st.distanceMeters/1000).toFixed(1)}km`:`${st.distanceMeters}m`}</span></div>
-       <button class="small-btn" data-action="busArrival" data-id="${esc(st.stationId)}" data-name="${esc(st.stationName)}">전체 버스</button>
-      </div>
-      <div class="meta-inline" style="margin-bottom:6px">${esc(st.regionName)} · ID ${esc(st.stationId)}</div>
-      ${st.arrivals?.length?st.arrivals.slice(0,4).map(b=>`<div style="display:flex;justify-content:space-between;font-size:12px;padding:4px 0;border-top:1px solid var(--border)">
-       <span><strong>${esc(b.routeName)}</strong> ${esc(b.routeDestName||'')}</span>
-       <span class="bus-eta-text ${b.predictTime1!=null&&b.predictTime1<=3?'soon':''}">${b.predictTime1!=null?`${b.predictTime1}분 후`:'대기'}</span>
-      </div>`).join(''):'<div class="meta-inline">전체 버스 버튼을 눌러 실시간 노선을 확인하세요.</div>'}
-     </div>`).join('')}
+     <div class="nearby-col-head">가까운 주요 버스 정류장 실시간 도착</div>
+     ${(nearbyTransitData.nearbyBuses||[]).map(st=>{
+      const saved=isBusFav(st.stationId);
+      return `<div class="nearby-station-card">
+       <div class="nearby-station-head">
+        <div><strong>${esc(st.stationName.split('·')[0].trim())}</strong> <span class="meta-inline">${st.distanceMeters>=1000?`${(st.distanceMeters/1000).toFixed(1)}km`:`${st.distanceMeters}m`}</span></div>
+        <div class="nearby-card-actions">
+         <button class="fav-star-btn ${saved?'active':''}" data-action="addSearchedStationFav" data-id="${esc(st.stationId)}" data-name="${esc(st.stationName)}" title="즐겨찾기 토글" aria-label="${esc(st.stationName)} 즐겨찾기">${saved?'★':'☆'}</button>
+         <button class="small-btn" data-action="busArrival" data-id="${esc(st.stationId)}" data-name="${esc(st.stationName)}" data-focus="bus">전체 버스</button>
+        </div>
+       </div>
+       <div class="meta-inline" style="margin-bottom:6px">${esc(st.regionName)} · ID ${esc(st.stationId)}</div>
+       ${st.arrivals?.length?st.arrivals.slice(0,4).map(b=>`<div class="nearby-mini-row">
+        <span><strong>${esc(b.routeName)}</strong> ${esc(b.routeDestName||'')}</span>
+        <span class="bus-eta-text ${b.predictTime1!=null&&b.predictTime1<=3?'soon':''}">${b.predictTime1!=null?(b.predictTime1<=1?'곧 도착':`${b.predictTime1}분 후`):'대기'}</span>
+       </div>`).join(''):'<div class="meta-inline">전체 버스 버튼을 눌러 실시간 노선을 확인하세요.</div>'}
+      </div>`;
+     }).join('')}
     </div>
    </div>`:'<div class="empty">위 버튼을 누르면 주변 지하철역·버스 정류장의 실시간 도착 정보를 바로 표시합니다.</div>'}
-  </section>
-  <section class="card card-padded wide">
+  </section>`:''}
+
+  ${showBus?`<section class="card card-padded wide" id="busSection">
+   <div class="card-title">
+    <strong><span class="ic-badge ic-sky">${iconSvg('transit')}</span>실시간 경기도 버스 도착 조회</strong>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+     ${transitActiveStation?`<button class="small-btn ${busAutoRefresh?'active-toggle':''}" data-action="toggleBusAutoRefresh" title="15초마다 자동 새로고침">${busAutoRefresh?'● 자동갱신 ON':'자동갱신 15초'}</button>
+     <button class="small-btn" data-action="busArrival" data-id="${esc(transitActiveStation.stationId)}" data-name="${esc(transitActiveStation.stationName)}">새로고침</button>`:''}
+    </div>
+   </div>
+   <div class="search-bar">
+    <input id="busSearchInput" class="field" value="${esc(busStationQuery)}" placeholder="정류장명 또는 정류장 ID 입력 (예: 수원역, 판교, 200000078)" aria-label="경기도 버스 정류장 검색">
+    <button class="btn primary" data-action="busSearch">정류장 검색</button>
+   </div>
+   <div class="chip-group-row">
+    <span class="chip-group-label">빠른 검색</span>
+    <div class="suggestions compact">
+     ${BUS_PRESET_KEYWORDS.map(kw=>`<button class="${busStationQuery===kw?'active':''}" data-action="busPresetKeyword" data-kw="${esc(kw)}">${esc(kw)}</button>`).join('')}
+     ${recent.buses.length?`<span class="chip-divider" aria-hidden="true"></span>${recent.buses.map(st=>`<button class="recent-chip ${transitActiveStation?.stationId===st.stationId?'active':''}" data-action="busArrival" data-id="${esc(st.stationId)}" data-name="${esc(st.stationName)}">최근 · ${esc(st.stationName.split('·')[0].trim())}</button>`).join('')}`:''}
+    </div>
+   </div>
+   ${transitStatusMsg?`<p class="subtle" style="margin:6px 0 10px">${esc(transitStatusMsg)}${transitQueryTime?` · ${esc(transitQueryTime.slice(11,16))} 기준`:''}</p>`:''}
+   ${transitStationsMode==='search'&&transitStations.length?`<div class="station-pick-list">
+    <div class="station-pick-head"><span>검색된 정류장 ${transitStations.length}곳 (클릭하여 실시간 도착 확인)</span><button class="tiny-link" data-action="busPresetReset">주요 거점 보기</button></div>
+    ${transitStations.slice(0,12).map(st=>{
+     const isCur=transitActiveStation?.stationId===st.stationId;
+     const fav=isBusFav(st.stationId);
+     return `<div class="station-pick-row ${isCur?'active':''}">
+      <button class="station-pick-main" data-action="busArrival" data-id="${esc(st.stationId)}" data-name="${esc(st.stationName)}">
+       <strong>${esc(st.stationName)}</strong>
+       <span class="meta-inline">${esc(st.regionName)} · ${st.mobileNo?`번호 ${esc(st.mobileNo)} · `:''}ID ${esc(st.stationId)}</span>
+      </button>
+      <div class="station-pick-actions">
+       <button class="fav-star-btn ${fav?'active':''}" data-action="addSearchedStationFav" data-id="${esc(st.stationId)}" data-name="${esc(st.stationName)}" aria-label="즐겨찾기">${fav?'★':'☆'}</button>
+       <button class="small-btn" data-action="busArrival" data-id="${esc(st.stationId)}" data-name="${esc(st.stationName)}">도착 보기</button>
+      </div>
+     </div>`;
+    }).join('')}
+   </div>`:`<div class="suggestions compact" style="margin-top:4px">
+    ${transitStations.slice(0,8).map(st=>`<button class="${transitActiveStation?.stationId===st.stationId?'active':''}" data-action="busArrival" data-id="${esc(st.stationId)}" data-name="${esc(st.stationName)}">${esc(st.regionName)} · ${esc(st.stationName.split('·')[0].trim())}${st.mobileNo?` (${esc(st.mobileNo)})`:''}</button>`).join('')}
+   </div>`}
+
+   ${transitLoading?'<div class="skeleton-stack" style="margin-top:10px"><div class="skeleton-row"></div><div class="skeleton-row"></div><div class="skeleton-row"></div></div>':transitActiveStation?`<div class="transit-board">
+    <div class="transit-board-head">
+     <div>
+      <strong style="font-size:15px">${esc(transitActiveStation.stationName)}</strong>
+      <span class="meta-inline" style="margin-left:6px">ID ${esc(transitActiveStation.stationId)} · ${transitArrivals.length}개 노선</span>
+     </div>
+     <button class="small-btn ${busFavActive?'active-toggle':''}" data-action="addSearchedStationFav" data-id="${esc(transitActiveStation.stationId)}" data-name="${esc(transitActiveStation.stationName)}">${busFavActive?'★ 즐겨찾기됨':'☆ 즐겨찾기 추가'}</button>
+    </div>
+    ${transitArrivals.length?`<div class="transit-filter-bar">
+     <input id="busRouteFilterInput" class="field filter-input" value="${esc(busRouteFilter)}" placeholder="노선 번호 또는 행선지 필터 (예: 3000, 7770, 강남)" aria-label="버스 노선 필터">
+     <button class="small-btn ${!busSoonOnly?'active-toggle':''}" data-action="busSoonFilter" data-soon="0">전체 (${transitArrivals.length})</button>
+     <button class="small-btn ${busSoonOnly?'active-toggle':''}" data-action="busSoonFilter" data-soon="1">5분 이내 (${transitArrivals.filter(b=>b.predictTime1!=null&&b.predictTime1<=5).length})</button>
+    </div>`:''}
+    <div id="busArrivalList">${renderBusArrivalRowsHtml()}</div>
+   </div>`:'<div class="empty" style="margin-top:10px">위 정류장 버튼을 누르거나 지도 핀·정류장 검색으로 실시간 버스 도착 카운트다운을 바로 확인할 수 있습니다.</div>'}
+  </section>`:''}
+
+  ${showSubway?`<section class="card card-padded wide" id="subwaySection">
+   <div class="card-title">
+    <strong><span class="ic-badge ic-emerald">${iconSvg('transit')}</span>실시간 서울시 지하철 도착 조회</strong>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+     ${subwayActiveStation?`<button class="small-btn ${subwayAutoRefresh?'active-toggle':''}" data-action="toggleSubwayAutoRefresh" title="15초마다 자동 새로고침">${subwayAutoRefresh?'● 자동갱신 ON':'자동갱신 15초'}</button>
+     <button class="small-btn" data-action="subwayArrival" data-name="${esc(subwayActiveStation)}">새로고침</button>`:''}
+    </div>
+   </div>
+   <div class="search-bar">
+    <input id="subwaySearchInput" class="field" value="${esc(subwayStationQuery)}" placeholder="지하철역 이름 입력 (예: 강남, 홍대입구, 신촌, 서울, 판교)" aria-label="서울시 지하철역 검색">
+    <button class="btn primary" data-action="subwaySearch">열차 조회</button>
+   </div>
+   <div class="chip-group-row">
+    <span class="chip-group-label">주요 · 최근역</span>
+    <div class="suggestions compact">
+     ${recent.subways.map(st=>`<button class="recent-chip ${subwayActiveStation===st?'active':''}" data-action="subwayArrival" data-name="${esc(st)}">최근 · ${esc(st)}역</button>`).join('')}
+     ${SUBWAY_PRESETS.filter(st=>!recent.subways.includes(st)).map(st=>`<button class="${subwayActiveStation===st?'active':''}" data-action="subwayArrival" data-name="${esc(st)}">${esc(st)}역</button>`).join('')}
+    </div>
+   </div>
+   ${subwayStatusMsg?`<p class="subtle" style="margin:6px 0 10px">${esc(subwayStatusMsg)}</p>`:''}
+   ${subwayLoading?'<div class="skeleton-stack" style="margin-top:10px"><div class="skeleton-row"></div><div class="skeleton-row"></div><div class="skeleton-row"></div></div>':subwayActiveStation?`<div class="transit-board">
+    <div class="transit-board-head">
+     <div>
+      <strong style="font-size:15px">${esc(subwayActiveStation)}역 실시간 열차</strong>
+      <span class="meta-inline" style="margin-left:6px">총 ${subwayArrivals.length}건</span>
+     </div>
+     <button class="small-btn ${subFavActive?'active-toggle':''}" data-action="addSubwayFav" data-name="${esc(subwayActiveStation)}">${subFavActive?'★ 즐겨찾기됨':'☆ 즐겨찾기 추가'}</button>
+    </div>
+    ${subwayLines.length>1?`<div class="suggestions compact" style="margin-bottom:10px">
+     <button class="${effectiveSubFilter==='전체'?'active':''}" data-action="subwayLineFilter" data-line="전체">전체 호선 (${subwayArrivals.length})</button>
+     ${subwayLines.map(ln=>`<button class="${effectiveSubFilter===ln.name?'active':''}" data-action="subwayLineFilter" data-line="${esc(ln.name)}">${esc(ln.name)} (${subwayArrivals.filter(a=>a.lineName===ln.name).length})</button>`).join('')}
+    </div>`:''}
+    ${filteredSubways.length?`<div class="subway-dir-grid">
+     <div class="subway-dir-col">
+      <div class="subway-dir-head">▲ 상행 · 내선 (${upTrains.length})</div>
+      ${upTrains.length?upTrains.slice(0,10).map(renderSubwayCardHtml).join(''):'<div class="meta-inline" style="padding:10px 4px">도착 예정 상행·내선 열차가 없습니다.</div>'}
+     </div>
+     <div class="subway-dir-col">
+      <div class="subway-dir-head">▼ 하행 · 외선 (${downTrains.length})</div>
+      ${downTrains.length?downTrains.slice(0,10).map(renderSubwayCardHtml).join(''):'<div class="meta-inline" style="padding:10px 4px">도착 예정 하행·외선 열차가 없습니다.</div>'}
+     </div>
+    </div>`:`<div class="empty">${esc(subwayActiveStation)}역에 도착 예정인 열차 정보가 없습니다.</div>`}
+   </div>`:'<div class="empty" style="margin-top:10px">위 역 버튼을 누르거나 지도 핀·역명을 입력하면 상행·하행별 실시간 열차 도착 게이지를 확인할 수 있습니다.</div>'}
+  </section>`:''}
+
+  ${showRoute?`<section class="card card-padded wide" id="routeSection">
    <div class="card-title">
     <strong><span class="ic-badge ic-amber">${iconSvg('calendar')}</span>일정 · 집 출발 동선 자동 계산 &amp; 지각 방지</strong>
     <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -2091,11 +3451,15 @@ function transport(){
      <button class="small-btn" data-action="editRoute">집·등교 설정</button>
     </div>
    </div>
-   <div style="display:grid;grid-template-columns:1fr 1fr auto;gap:8px;margin-bottom:10px">
+   <div class="route-calc-form">
     <input id="routeFromInput" class="field" value="${esc(routeFromInput||p.homeAddress||p.departure||'서울역')}" placeholder="출발지 (집 주소/역명)" aria-label="출발지">
+    <button class="small-btn route-swap-btn" data-action="swapRouteInputs" title="출발지·목적지 바꾸기" aria-label="출발지·목적지 바꾸기">⇄</button>
     <input id="routeToInput" class="field" value="${esc(routeToInput)}" placeholder="목적지 (예: 강남역, 홍대입구, 신촌역)" aria-label="목적지">
     <button class="btn primary" data-action="calcRouteLookup" ${routeCalcLoading?'disabled':''}>${routeCalcLoading?'계산 중…':'동선 계산'}</button>
    </div>
+   ${quickDestCandidates.length?`<div class="suggestions compact" style="margin:0 0 10px">
+    ${quickDestCandidates.map(dest=>`<button data-action="quickRouteTo" data-to="${esc(dest)}">→ ${esc(dest)}</button>`).join('')}
+   </div>`:''}
    ${routeCalcError?`<p class="subtle danger-text">${esc(routeCalcError)}</p>`:''}
    ${routeCalcResult?`<div class="sync-info" style="margin-bottom:12px">
     <strong>${esc(routeCalcResult.fromName)} → ${esc(routeCalcResult.toName)}</strong> · ${esc(routeCalcResult.summary)}
@@ -2103,84 +3467,22 @@ function transport(){
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
      <button class="small-btn" data-action="saveCalcRouteAsEvent">이 목적지로 오늘 일정 추가</button>
      <a class="small-btn" target="_blank" rel="noopener noreferrer" href="https://map.naver.com/p/search/${encodeURIComponent(routeCalcResult.toName)}">네이버지도 ↗</a>
+     <a class="small-btn" target="_blank" rel="noopener noreferrer" href="https://map.kakao.com/?q=${encodeURIComponent(routeCalcResult.toName)}">카카오맵 ↗</a>
     </div>
    </div>`:''}
    <strong style="font-size:13px;display:block;margin-top:6px">오늘 출발 타이머 (${departures.length}건 · ${nowTimeKST()} 기준 실시간)</strong>
    ${departures.length?departures.map(d=>`<div class="departure-row ${d.tone==='danger'?'urgent':d.tone==='warn'?'soon':''}">
-    <div>
-     <strong>[${esc(d.kind)}] ${esc(d.title)} (${esc(d.targetTime)})</strong>
-     <div class="meta-inline">${esc(d.from)} → ${esc(d.to)} · ${esc(d.routeSummary)}</div>
+    <div style="display:flex;align-items:center;gap:12px;min-width:0">
+     ${renderGaugeSvg({baseSec:d.diffMin>0?d.diffMin*60:0,fetchedAt:Date.now(),horizonSec:3600,size:46,staticLabel:d.diffMin<0?'지각':''})}
+     <div style="min-width:0">
+      <strong>[${esc(d.kind)}] ${esc(d.title)} (${esc(d.targetTime)})</strong>
+      <div class="meta-inline">${esc(d.from)} → ${esc(d.to)} · ${esc(d.routeSummary)}</div>
+     </div>
     </div>
     <div style="text-align:right">
      <span class="status-text ${d.tone}">${esc(d.statusLabel)}</span>
     </div>
    </div>`).join(''):'<div class="subtle" style="margin-top:6px">오늘 출발 계산할 일정이 없습니다. 플래너에서 일정에 <strong>장소</strong>를 입력하면 집에서 출발해야 하는 시각을 실시간으로 알려드려요.</div>'}
-  </section>
-  <section class="card card-padded wide">
-   <div class="card-title">
-    <strong><span class="ic-badge ic-sky">${iconSvg('transit')}</span>실시간 경기도 버스 도착 조회</strong>
-    ${transitActiveStation?`<button class="small-btn" data-action="busArrival" data-id="${esc(transitActiveStation.stationId)}" data-name="${esc(transitActiveStation.stationName)}">새로고침</button>`:''}
-   </div>
-   <div class="search-bar">
-    <input id="busSearchInput" class="field" placeholder="정류장명 또는 9자리 정류장 ID 입력 (예: 수원역, 판교, 200000078)" aria-label="경기도 버스 정류장 검색">
-    <button class="btn primary" data-action="busSearch">조회</button>
-   </div>
-   ${transitStatusMsg?`<p class="subtle" style="margin:0 0 10px">${esc(transitStatusMsg)}${transitQueryTime?` · ${esc(transitQueryTime.slice(11,16))} 기준`:''}</p>`:''}
-   <div class="suggestions" style="margin-top:0">
-    ${transitStations.slice(0,6).map(st=>`<button data-action="busArrival" data-id="${esc(st.stationId)}" data-name="${esc(st.stationName)}">${esc(st.regionName)} · ${esc(st.stationName.split('·')[0].trim())}</button>`).join('')}
-   </div>
-   ${transitLoading?'<div class="empty">실시간 버스 도착 정보를 불러오는 중…</div>':transitActiveStation?(transitArrivals.length?`<div>
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-     <strong style="font-size:14px">${esc(transitActiveStation.stationName)} (${esc(transitActiveStation.stationId)})</strong>
-     <button class="small-btn" data-action="addSearchedStationFav" data-id="${esc(transitActiveStation.stationId)}" data-name="${esc(transitActiveStation.stationName)}">+ 즐겨찾기 추가</button>
-    </div>
-    ${transitArrivals.slice(0,15).map(b=>`<div class="list-item">
-     <div style="display:flex;align-items:center;gap:12px;min-width:0;flex:1">
-      <span class="bus-route-code">${esc(b.routeName)}</span>
-      <div style="min-width:0">
-       <strong>${esc(b.routeDestName||'종점 방면')}</strong>
-       <p>${b.locationNo1!=null?`${b.locationNo1}정거장 전${b.stationNm1?` (${esc(b.stationNm1)})`:''}`:'도착 정보 대기 중'}${b.remainSeatCnt1!=null?` · 빈좌석 ${b.remainSeatCnt1}석`:''}${b.lowPlate1?' · 저상':''}</p>
-      </div>
-     </div>
-     <div class="actions" style="flex-direction:column;align-items:flex-end;gap:2px">
-      <span class="bus-eta-text ${b.predictTime1!=null&&b.predictTime1<=3?'soon':''}">${b.predictTime1!=null?`${b.predictTime1}분 후`:'정보 없음'}</span>
-      ${b.predictTime2!=null?`<span class="meta-inline">다음 ${b.predictTime2}분</span>`:''}
-     </div>
-    </div>`).join('')}
-   </div>`:`<div class="empty">${esc(transitActiveStation.stationName)}에 도착 예정인 버스가 없습니다.</div>`):'<div class="empty">위 주요 정류장 버튼을 누르거나 정류장 ID를 검색하면 실시간 버스 도착 시각을 확인할 수 있습니다.</div>'}
-  </section>
-  <section class="card card-padded wide">
-   <div class="card-title">
-    <strong><span class="ic-badge ic-emerald">${iconSvg('transit')}</span>실시간 서울시 지하철 도착 조회</strong>
-    ${subwayActiveStation?`<button class="small-btn" data-action="subwayArrival" data-name="${esc(subwayActiveStation)}">새로고침</button>`:''}
-   </div>
-   <div class="search-bar">
-    <input id="subwaySearchInput" class="field" value="${esc(subwayStationQuery)}" placeholder="지하철역 이름 입력 (예: 강남, 홍대입구, 신촌, 서울, 수원)" aria-label="서울시 지하철역 검색">
-    <button class="btn primary" data-action="subwaySearch">조회</button>
-   </div>
-   ${subwayStatusMsg?`<p class="subtle" style="margin:0 0 10px">${esc(subwayStatusMsg)}</p>`:''}
-   <div class="suggestions" style="margin-top:0">
-    ${SUBWAY_PRESETS.map(st=>`<button data-action="subwayArrival" data-name="${esc(st)}">${esc(st)}역</button>`).join('')}
-   </div>
-   ${subwayLoading?'<div class="empty">실시간 지하철 도착 정보를 불러오는 중…</div>':subwayActiveStation?(subwayArrivals.length?`<div>
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-     <strong style="font-size:14px">${esc(subwayActiveStation)}역 실시간 열차 (${subwayArrivals.length}건)</strong>
-     <button class="small-btn" data-action="addSubwayFav" data-name="${esc(subwayActiveStation)}">+ 즐겨찾기 추가</button>
-    </div>
-    ${subwayArrivals.slice(0,16).map(b=>`<div class="list-item">
-     <div style="display:flex;align-items:center;gap:12px;min-width:0;flex:1">
-      <span class="subway-line-tag sub-${esc(b.subwayId)}">${esc(b.lineName)}</span>
-      <div style="min-width:0">
-       <strong>${esc(b.trainLineNm||`${b.bstatnNm}행`)} <span class="meta-inline">· ${esc(b.updnLine)}</span></strong>
-       <p>${b.arvlMsg3?`현재 ${esc(b.arvlMsg3)}`:'위치 정보 수신 중'}${b.btrainSttus&&b.btrainSttus!=='일반'?` · ${esc(b.btrainSttus)}`:''}${b.lstcarAt?' · 막차':''}</p>
-      </div>
-     </div>
-     <div class="actions" style="flex-direction:column;align-items:flex-end;gap:2px">
-      <span class="bus-eta-text ${(b.barvlDt>0&&b.barvlDt<=180)||/도착|진입|전역/.test(b.arvlMsg2)?'soon':''}">${esc(b.arvlMsg2||'도착 정보 대기')}</span>
-      ${b.bstatnNm?`<span class="meta-inline">${esc(b.bstatnNm)}행</span>`:''}
-     </div>
-    </div>`).join('')}
-   </div>`:`<div class="empty">${esc(subwayActiveStation)}역에 도착 예정인 열차 정보가 없습니다.</div>`):'<div class="empty">위 주요 역 버튼을 누르거나 역 이름을 입력하면 서울시 지하철 실시간 도착 정보를 바로 확인할 수 있습니다.</div>'}
   </section>
   <section class="card card-padded">
    ${section('기본 통학 경로 · 지각 위험 안내','','','indigo','indigo')}
@@ -2212,18 +3514,19 @@ function transport(){
      <button class="small-btn danger-text" data-action="deleteRoute" data-id="${esc(r.id)}">삭제</button>
     </div>
    </div>`).join(''):'<div class="empty">학원, 독서실 경로를 등록해 소요시간·요금·막차를 비교하세요.</div>'}
-  </section>
-  <section class="card card-padded wide">
-   <div class="card-title"><strong><span class="ic-badge ic-emerald">${iconSvg('transit')}</span>버스 정류장 · 지하철역 즐겨찾기 (${favs.length})</strong><button class="btn" data-action="newTransitFav">+ 정류장/역 추가</button></div>
+  </section>`:''}
+
+  ${(showAll||showRoute)?`<section class="card card-padded wide">
+   <div class="card-title"><strong><span class="ic-badge ic-emerald">${iconSvg('transit')}</span>버스 정류장 · 지하철역 즐겨찾기 관리 (${favs.length})</strong><button class="btn" data-action="newTransitFav">+ 정류장/역 추가</button></div>
    ${favs.length?favs.map(f=>`<div class="list-item">
     <div><strong>[${esc(f.kind)}] ${esc(f.name)}</strong><p>정류장 ID/코드: ${esc(f.code||'-')} · 노선: ${esc(f.line||'-')}</p></div>
     <div class="actions">
-     ${/^\d{8,10}$/.test(String(f.code||''))?`<button class="small-btn" data-action="busArrival" data-id="${esc(f.code)}" data-name="${esc(f.name)}">도착 조회</button>`:f.kind==='지하철'?`<button class="small-btn" data-action="subwayArrival" data-name="${esc(f.name)}">도착 조회</button>`:''}
+     ${/^\d{8,10}$/.test(String(f.code||''))?`<button class="small-btn" data-action="busArrival" data-id="${esc(f.code)}" data-name="${esc(f.name)}" data-focus="bus">도착 조회</button>`:f.kind==='지하철'?`<button class="small-btn" data-action="subwayArrival" data-name="${esc(f.name)}" data-focus="subway">도착 조회</button>`:''}
      <a class="small-btn" target="_blank" rel="noopener noreferrer" href="https://map.naver.com/p/search/${encodeURIComponent(f.name)}">지도 조회 ↗</a>
      <button class="small-btn danger-text" data-action="deleteTransitFav" data-id="${esc(f.id)}">삭제</button>
     </div>
    </div>`).join(''):'<div class="empty">자주 이용하는 버스 정류장이나 지하철역을 즐겨찾기에 등록하세요.</div>'}
-  </section>
+  </section>`:''}
  </div>`;
 }
 
@@ -2355,7 +3658,7 @@ function renderEvents(){
      <strong>${esc(e.time)} · ${esc(e.title)}</strong>
      <p>${esc(e.category||'개인')}${e.location?` · 장소: ${esc(e.location)}`:''}${Number(e.travelMinutes)>0?` · 이동 ${Number(e.travelMinutes)}분 (출발 ${subtractMinutes(e.time,Number(e.travelMinutes)+5)})`:''}${e.routeSummary?` · ${esc(e.routeSummary)}`:''}${e.repeat&&e.repeat!=='none'?` · ${e.repeat==='weekly'?'매주':'매월'} 반복`:''}${e.description?` · ${esc(e.description)}`:''}</p>
     </div>
-    <div class="actions"><button class="small-btn" data-action="editEvent" data-id="${esc(e.id)}">수정</button><button class="small-btn danger-text" data-action="deleteEvent" data-id="${esc(e.id)}">삭제</button></div>
+    <div class="actions">${e.location?`<button class="small-btn" data-action="planTransitForLocation" data-location="${esc(e.location)}">동선·지도</button>`:''}<button class="small-btn" data-action="editEvent" data-id="${esc(e.id)}">수정</button><button class="small-btn danger-text" data-action="deleteEvent" data-id="${esc(e.id)}">삭제</button></div>
    </div>`).join(''):'<div class="empty">선택한 날의 일정이 없어요.</div>'}
    ${aiScheduleText?`<div class="sync-info" style="margin-top:12px;white-space:pre-wrap"><strong>AI 추천 시간 배분</strong>\n${esc(aiScheduleText)}</div>`:''}
    <h3 class="upcoming-heading">다가오는 일정</h3>
@@ -2642,7 +3945,7 @@ function renderAcademicTools(){
  const aiMode=state.settings?.aiMode||'rules';
  const isGenAi=aiMode==='gemini'||aiMode==='groq';
  const voiceLoop=!!state.settings?.voiceLoop;
- const quickPrompts=['오늘 요약','날씨 어때?','오늘 할 일','내일 시간표','시험 디데이','공부 통계','과제 추가'];
+ const quickPrompts=['오늘 요약','실시간 교통 · 출발','날씨 어때?','오늘 할 일','내일 시간표','시험 디데이','공부 통계','과제 추가'];
  return `<div class="page-title">
   <span class="kicker">PERSONAL ASSISTANT</span>
   <h1>Vertex 비서</h1>
@@ -2822,7 +4125,7 @@ function settings(){
    <div class="list-item"><div><strong>미성년자 개인정보 보호 절차</strong><p>학습 기록·오답노트·성적은 기기 내 로컬, 본인 Google 시트, 또는 UID 격리 문서에만 저장하며 제3자 광고 제공을 하지 않습니다.</p></div><span class="status-text good">준수</span></div>
    ${opsStatusData?`<div class="sync-info" style="margin-top:10px">
     <strong>서버 실시간 상태:</strong> 가동 ${opsStatusData.uptimeSec}초 · API 총 ${opsStatusData.counts?.totalApiRequests||0}회 · AI ${opsStatusData.counts?.aiRequests||0}회 · NEIS ${opsStatusData.counts?.neisRequests||0}회 · 날씨 ${opsStatusData.counts?.weatherRequests||0}회 · 교통 ${opsStatusData.counts?.transitRequests||0}회 · 제한 차단 ${opsStatusData.counts?.rateLimitedCount||0}회<br>
-    연동 상태: AI(${esc(opsStatusData.integrations?.aiProvider||'미설정')}) · NEIS(${opsStatusData.integrations?.neisConfigured?'키 설정됨':'미설정'}) · 경기도 버스(${opsStatusData.integrations?.busConfigured?'키 설정됨':'미설정'}) · 서울 지하철(${opsStatusData.integrations?.seoulSubwayConfigured?'키 설정됨':'미설정'}) · 기상청(${opsStatusData.integrations?.kmaWeatherConfigured?'키 탑재 + Open-Meteo 폴백':'Open-Meteo'}) · Google Sheets(${opsStatusData.integrations?.sheetSyncConfigured?'연동됨':'미설정'})
+    연동 상태: AI(${esc(opsStatusData.integrations?.aiProvider||'미설정')}) · NEIS(${opsStatusData.integrations?.neisConfigured?'키 설정됨':'미설정'}) · 경기도 버스(${esc(opsStatusData.integrations?.busProvider||(opsStatusData.integrations?.busConfigured?'연동됨':'미설정'))}) · 서울 지하철(${esc(opsStatusData.integrations?.subwayProvider||(opsStatusData.integrations?.seoulSubwayConfigured?'연동됨':'미설정'))}) · 기상청(${opsStatusData.integrations?.kmaWeatherConfigured?'키 탑재 + Open-Meteo 폴백':'Open-Meteo'}) · Google Sheets(${opsStatusData.integrations?.sheetSyncConfigured?'연동됨':'미설정'})
     ${opsStatusData.recentErrors?.length?`<div style="margin-top:8px;color:var(--danger)">최근 서버 오류 (${opsStatusData.recentErrors.length}건): ${esc(opsStatusData.recentErrors[0].source)} [${opsStatusData.recentErrors[0].status}] ${esc(opsStatusData.recentErrors[0].message)}</div>`:'<div style="margin-top:6px;color:var(--good)">최근 서버 오류 없음</div>'}
    </div>`:`<p class="subtle" style="margin-top:10px">서버 상태 새로고침을 누르면 실시간 API 현황과 오류 로그를 확인할 수 있어요.</p>`}
   </section>
@@ -2877,6 +4180,7 @@ async function handleVoiceDeviceAction(a,id){
 
 // ---------- Render & Navigation ----------
 function render(){
+ destroyTransitMap();
  const map={
   home,school,transport,planner,study,
   notes:()=>{plannerPanel='notes';return planner()},
@@ -2893,15 +4197,23 @@ function render(){
   dot.classList.toggle('hidden',!unread);
  }
  if(page==='assistant'){const el=$('chatHistory');if(el)el.scrollTop=el.scrollHeight}
+ if(page==='transport')syncTransitMap();
+ syncTransitCountdownTimer();
  document.title=`${page==='home'?'Vertex':page.toUpperCase()+' · Vertex'} | Synox Studios`;
 }
 
 function goPage(p){
  if(p!=='settings')voiceOneTimeToken='';
  page=p;
+ syncTransitAutoRefresh();
+ syncBusRouteAutoTimer();
  if(p==='settings')fetchOpsStatus();
  if(p==='school')autoSyncNeisIfNeeded(false);
- if(p==='transport'&&!nearbyTransitData&&!nearbyTransitLoading)fetchNearbyTransit({useSavedOrWeather:true});
+ if(p==='transport'){
+  ensureMapConfig();
+  if(!nearbyTransitData&&!nearbyTransitLoading)fetchNearbyTransit({useSavedOrWeather:true});
+  if(!mapPointsData&&!mapPointsLoading)fetchMapPoints({useSavedOrWeather:true,silent:true});
+ }
  render();
  globalThis.scrollTo?.({top:0,behavior:'instant'});
 }
@@ -3109,7 +4421,22 @@ function answerMessage(raw){
   return list.length?'앞으로 7일간 일정이에요.\n'+list.map(x=>`${x.date} ${x.time} ${x.title}`).join('\n'):'앞으로 7일간 등록된 일정이 없어요.';
  }
  if(/급식|점심|밥/.test(msg))return state.profile.lunch?`입력된 급식 정보: ${state.profile.lunch}`:'오늘 급식 정보가 아직 등록되지 않았어요.';
- if(/버스|지하철|교통|학교.*(가|도착)/.test(msg))return `저장된 통학 경로: ${state.profile.departure} → ${state.profile.destination}. 실시간 API 연동 상태는 교통 탭에서 확인하세요.`;
+ if(/버스|지하철|교통|학교.*(가|도착)|출발|막차/.test(msg)){
+  const deps=computeDepartureAlerts();
+  const lines=[`[실시간 교통 · 동선 브리핑]`, `• 기본 통학: ${state.profile.departure} → ${state.profile.destination} (${commuteRiskStatus().label})`];
+  if(deps.length)lines.push(`• 다음 출발: ${deps[0].title} (${deps[0].targetTime}) — ${deps[0].statusLabel}`);
+  if(transitActiveStation&&transitArrivals.length){
+   lines.push(`• 버스 (${transitActiveStation.stationName}): `+transitArrivals.slice(0,3).map(b=>`${b.routeName}번 ${b.predictTime1!=null?`${b.predictTime1}분`:'대기'}`).join(', '));
+  }
+  if(subwayActiveStation&&subwayArrivals.length){
+   lines.push(`• 지하철 (${subwayActiveStation}역): `+subwayArrivals.slice(0,3).map(b=>`${b.lineName} ${b.bstatnNm||''}행 ${b.arvlMsg2}`).join(', '));
+  }
+  if(state.transitFavorites?.length){
+   lines.push(`• 즐겨찾기 ${state.transitFavorites.length}곳 등록됨 (${state.transitFavorites.slice(0,3).map(f=>f.name.split('·')[0].trim()).join(', ')})`);
+  }
+  lines.push('• 교통 탭 지도에서 정류장/역을 직접 클릭해 실시간 도착 게이지를 확인할 수 있어요.');
+  return lines.join('\n');
+ }
  if(/안녕|도움|할 ?수/.test(msg))return '날씨·학교 시간표·급식·과제·시험 디데이·성적·공부 시간을 확인할 수 있어요. 상단에서 생성형 AI 모드로 전환해 자유 대화도 할 수 있습니다.';
  return '기본 규칙 비서 모드예요. "오늘 요약", "날씨 어때?", "오늘 할 일", "시험 디데이", "성적 알려줘"처럼 물어보거나 상단에서 생성형 AI(Groq) 모드로 전환해 보세요.';
 }
@@ -3303,8 +4630,171 @@ async function onAction(el){
   case'deleteRoute':mutate(s=>s.routes=s.routes.filter(x=>x.id!==id));break;
   case'newTransitFav':openEditor('transitFav');break;
   case'deleteTransitFav':mutate(s=>s.transitFavorites=s.transitFavorites.filter(x=>x.id!==id));break;
+  case'transportPanel':transportPanel=el.dataset.panel||'all';render();break;
+  case'watchArrival':{
+   const wKey=el.dataset.watchKey||'';
+   const wLbl=el.dataset.label||'선택한 교통편';
+   const wBase=el.dataset.base!==undefined&&el.dataset.base!==''?Number(el.dataset.base):null;
+   const wFetched=Number(el.dataset.fetched)||Date.now();
+   toggleWatchArrival(wKey,wLbl,wBase,wFetched);
+   break;
+  }
+  case'refreshFavs':refreshAllFavorites(false);break;
+  case'mapSearch':fetchMapPoints({keyword:$('mapSearchInput')?.value||''});break;
+  case'mapUseGps':fetchMapPoints({useGps:true});break;
+  case'mapUseHome':fetchMapPoints({useSavedOrWeather:true});break;
+  case'mapUseSchool':fetchMapPoints({keyword:state.profile.school||state.profile.destination||'학교'});break;
+  case'mapPinFilter':mapPinFilter=el.dataset.filter||'all';render();break;
+  case'toggleMapStyle':mapTileStyle=mapTileStyle==='carto'?'esri':'carto';render();break;
+  case'toggleMapEngine':{
+   mapEngine=mapEngine==='osm'?'auto':'osm';
+   if(mapEngine!=='osm'&&mapConfig?.kakaoJsKey&&kakaoSdkState==='idle')loadKakaoMapsSdk(mapConfig.kakaoJsKey);
+   render();
+   break;
+  }
+  case'retryKakaoSdk':{
+   kakaoSdkState='idle';kakaoErrorReason='';mapEngine='auto';
+   if(mapConfig?.kakaoJsKey)loadKakaoMapsSdk(mapConfig.kakaoJsKey);
+   else ensureMapConfig();
+   render();
+   break;
+  }
+  case'trackBusRoute':{
+   const rId=el.dataset.routeId||'';
+   if(!rId)break;
+   await trackBusRoute({
+    routeId:rId,
+    routeName:el.dataset.routeName||'',
+    routeTypeCd:el.dataset.routeType||'',
+    routeDestName:el.dataset.dest||'',
+    plateNo:el.dataset.plate||'',
+    stationId:el.dataset.stationId||'',
+    stationName:el.dataset.stationName||''
+   });
+   break;
+  }
+  case'refreshTrackedBusRoute':{
+   if(trackedBusRoute?.routeId){
+    await trackBusRoute({
+     routeId:trackedBusRoute.routeId,
+     routeName:trackedBusRoute.routeName,
+     routeTypeCd:trackedBusRoute.routeTypeCd,
+     routeDestName:trackedBusRoute.routeDestName,
+     plateNo:trackedBusRoute.targetPlateNo,
+     stationId:trackedBusRoute.targetStationId,
+     stationName:trackedBusRoute.targetStationName,
+     keepDirection:true
+    });
+   }
+   break;
+  }
+  case'closeTrackedBusRoute':closeTrackedBusRoute();break;
+  case'trackedBusDir':{
+   if(trackedBusRoute){
+    trackedBusRoute.direction=el.dataset.dir==='down'?'down':'up';
+    trackedBusRoute._fitted=false;
+    render();
+   }
+   break;
+  }
+  case'scrollToTrackedTarget':{
+   document.querySelector?.('.route-stop-row.is-target')?.scrollIntoView?.({block:'center',behavior:'smooth'});
+   break;
+  }
+  case'focusTrackedStop':{
+   const sid=el.dataset.stationId||'';
+   const sname=el.dataset.stationName||'';
+   const slat=Number(el.dataset.lat);
+   const slon=Number(el.dataset.lon);
+   if(sid){
+    if(Number.isFinite(slat)&&Number.isFinite(slon)){
+     mapSelectedPin={type:'bus',id:sid,name:sname,meta:'노선 정류장 선택됨',lat:slat,lon:slon};
+    }
+    await fetchBusArrival(sid,sname);
+   }
+   break;
+  }
+  case'selectMapPinBtn':{
+   const pin={type:el.dataset.type,id:el.dataset.id,name:el.dataset.name,meta:el.dataset.meta,lat:Number(el.dataset.lat),lon:Number(el.dataset.lon)};
+   selectMapPin(pin);
+   break;
+  }
+  case'toggleSelectedMapFav':{
+   if(!mapSelectedPin)break;
+   if(mapSelectedPin.type==='subway'){
+    const stName=String(mapSelectedPin.id||'').replace(/역$/,'');
+    if(!isSubwayFav(stName)){
+     mutate(s=>s.transitFavorites.push({id:uid(),kind:'지하철',name:stName,code:mapSelectedPin.meta?.split('·')[0]?.trim()||'서울 지하철',line:'지도에서 추가'}));
+     toast(`'${stName}역'을 즐겨찾기에 추가했어요`);
+    }else{
+     mutate(s=>s.transitFavorites=s.transitFavorites.filter(f=>!(f.kind==='지하철'&&String(f.name||'').replace(/역$/,'')===stName)));
+     toast(`'${stName}역'을 즐겨찾기에서 해제했어요`);
+    }
+   }else{
+    const sid=String(mapSelectedPin.id||'');
+    if(!isBusFav(sid)){
+     mutate(s=>s.transitFavorites.push({id:uid(),kind:'버스',name:mapSelectedPin.name,code:sid,line:transitArrivals.slice(0,3).map(b=>b.routeName).join(' · ')||'경기도 버스'}));
+     toast(`'${mapSelectedPin.name}'을(를) 즐겨찾기에 추가했어요`);
+    }else{
+     mutate(s=>s.transitFavorites=s.transitFavorites.filter(f=>String(f.code||'')!==sid));
+     toast(`'${mapSelectedPin.name}'을(를) 즐겨찾기에서 해제했어요`);
+    }
+   }
+   break;
+  }
+  case'useSelectedMapAsFrom':{
+   if(!mapSelectedPin)break;
+   routeFromInput=mapSelectedPin.name;
+   if(transportPanel!=='all'&&transportPanel!=='route')transportPanel='route';
+   render();
+   toast(`출발지를 '${mapSelectedPin.name}'(으)로 설정했어요`);
+   break;
+  }
+  case'useSelectedMapAsTo':{
+   if(!mapSelectedPin)break;
+   routeToInput=mapSelectedPin.name;
+   if(transportPanel!=='all'&&transportPanel!=='route')transportPanel='route';
+   calculateRouteBetween(routeFromInput||state.profile.homeAddress||state.profile.departure||'서울역',routeToInput);
+   break;
+  }
+  case'openSchoolTransit':{
+   const dest=(state.profile.school||state.profile.destination||'').trim();
+   if(!dest){toast('학교 이름이 설정되어 있지 않습니다.');break}
+   page='transport';transportPanel='all';routeToInput=dest;
+   fetchMapPoints({keyword:dest,silent:true});
+   calculateRouteBetween(state.profile.homeAddress||state.profile.departure||'서울역',dest);
+   break;
+  }
+  case'planTransitForLocation':{
+   const loc=String(el.dataset.location||'').trim();
+   if(!loc)break;
+   page='transport';transportPanel='all';routeToInput=loc;
+   fetchMapPoints({keyword:loc,silent:true});
+   calculateRouteBetween(state.profile.homeAddress||state.profile.departure||'서울역',loc);
+   break;
+  }
   case'busSearch':searchBusStations($('busSearchInput')?.value||'');break;
-  case'busArrival':fetchBusArrival(id,el.dataset.name||'');break;
+  case'busPresetKeyword':{
+   const kw=el.dataset.kw||'';
+   searchBusStations(kw);
+   break;
+  }
+  case'busPresetReset':{
+   transitStationsMode='presets';busStationQuery='';transitStatusMsg='';
+   searchBusStations('');
+   break;
+  }
+  case'busSoonFilter':busSoonOnly=el.dataset.soon==='1';render();break;
+  case'toggleBusAutoRefresh':busAutoRefresh=!busAutoRefresh;syncTransitAutoRefresh();render();toast(busAutoRefresh?'버스 15초 자동 새로고침을 켰습니다':'버스 자동 새로고침을 껐습니다');break;
+  case'toggleSubwayAutoRefresh':subwayAutoRefresh=!subwayAutoRefresh;syncTransitAutoRefresh();render();toast(subwayAutoRefresh?'지하철 15초 자동 새로고침을 켰습니다':'지하철 자동 새로고침을 껐습니다');break;
+  case'subwayLineFilter':subwayLineFilter=el.dataset.line||'전체';render();break;
+  case'busArrival':{
+   if(el.dataset.homeJump==='1'){page='transport';transportPanel='bus'}
+   else if(el.dataset.focus==='bus'&&transportPanel!=='all'&&transportPanel!=='bus')transportPanel='bus';
+   await fetchBusArrival(id,el.dataset.name||'');
+   if(el.dataset.focus==='bus'||el.dataset.homeJump==='1')$('busSection')?.scrollIntoView?.({behavior:'smooth',block:'start'});
+   break;
+  }
   case'detectNearbyTransit':fetchNearbyTransit({useGps:true});break;
   case'nearbyHome':fetchNearbyTransit({useSavedOrWeather:true});break;
   case'nearbyByAddress':fetchNearbyTransit({address:$('nearbyAddressInput')?.value||''});break;
@@ -3320,6 +4810,19 @@ async function onAction(el){
     fetchNearbyTransit({useSavedOrWeather:true});
     toast('현재 위치를 집 좌표로 저장했습니다');
    },()=>toast('위치 권한을 허용해 주세요.'));
+   break;
+  }
+  case'swapRouteInputs':{
+   const curFrom=$('routeFromInput')?.value||routeFromInput||state.profile.homeAddress||state.profile.departure||'서울역';
+   const curTo=$('routeToInput')?.value||routeToInput||'';
+   routeFromInput=curTo;routeToInput=curFrom;
+   render();
+   break;
+  }
+  case'quickRouteTo':{
+   routeFromInput=$('routeFromInput')?.value||state.profile.homeAddress||state.profile.departure||'서울역';
+   routeToInput=el.dataset.to||'';
+   calculateRouteBetween(routeFromInput,routeToInput);
    break;
   }
   case'calcRouteLookup':{
@@ -3349,23 +4852,35 @@ async function onAction(el){
    break;
   }
   case'subwaySearch':fetchSubwayArrival($('subwaySearchInput')?.value||'');break;
-  case'subwayArrival':fetchSubwayArrival(el.dataset.name||'');break;
+  case'subwayArrival':{
+   if(el.dataset.homeJump==='1'){page='transport';transportPanel='subway'}
+   else if(el.dataset.focus==='subway'&&transportPanel!=='all'&&transportPanel!=='subway')transportPanel='subway';
+   await fetchSubwayArrival(el.dataset.name||'');
+   if(el.dataset.focus==='subway'||el.dataset.homeJump==='1')$('subwaySection')?.scrollIntoView?.({behavior:'smooth',block:'start'});
+   break;
+  }
   case'addSubwayFav':{
-   const stName=(el.dataset.name||subwayActiveStation||'').trim();
+   const stName=(el.dataset.name||subwayActiveStation||'').trim().replace(/역$/,'');
    if(!stName)break;
-   if(!state.transitFavorites.some(f=>f.kind==='지하철'&&f.name===stName)){
+   if(!isSubwayFav(stName)){
     const lines=[...new Set(subwayArrivals.map(b=>b.lineName))].slice(0,3).join(' · ')||'서울 지하철';
     mutate(s=>s.transitFavorites.push({id:uid(),kind:'지하철',name:stName,code:lines,line:'실시간 열차 조회'}));
     toast(`'${stName}역'을 즐겨찾기에 추가했어요`);
-   }else toast('이미 즐겨찾기에 있는 역입니다');
+   }else{
+    mutate(s=>s.transitFavorites=s.transitFavorites.filter(f=>!(f.kind==='지하철'&&String(f.name||'').replace(/역$/,'')===stName)));
+    toast(`'${stName}역'을 즐겨찾기에서 해제했어요`);
+   }
    break;
   }
   case'addSearchedStationFav':{
    const sName=el.dataset.name||`정류장 ${id}`;
-   if(!state.transitFavorites.some(f=>f.code===id)){
+   if(!isBusFav(id)){
     mutate(s=>s.transitFavorites.push({id:uid(),kind:'버스',name:sName,code:id,line:transitArrivals.slice(0,3).map(b=>b.routeName).join(' · ')||'경기도 버스'}));
     toast(`'${sName}'을(를) 즐겨찾기에 추가했어요`);
-   }else toast('이미 즐겨찾기에 있는 정류장입니다');
+   }else{
+    mutate(s=>s.transitFavorites=s.transitFavorites.filter(f=>String(f.code||'')!==String(id)));
+    toast(`'${sName}'을(를) 즐겨찾기에서 해제했어요`);
+   }
    break;
   }
   case'newTask':openEditor('task');break;
@@ -3619,6 +5134,11 @@ document.addEventListener('input',e=>{
   if($('cmWords'))$('cmWords').textContent=`${m.words}개`;
   if($('cmBytes'))$('cmBytes').textContent=`${m.bytes}B`;
  }
+ if(e.target.id==='busRouteFilterInput'){
+  busRouteFilter=e.target.value;
+  const listEl=$('busArrivalList');
+  if(listEl)listEl.innerHTML=renderBusArrivalRowsHtml();
+ }
  if(e.target.id==='examMinInput'||e.target.id==='examQInput'){
   examMinutes=Math.max(1,Number($('examMinInput')?.value)||50);
   examQuestions=Math.max(1,Number($('examQInput')?.value)||25);
@@ -3629,6 +5149,7 @@ document.addEventListener('input',e=>{
 });
 
 document.addEventListener('keydown',e=>{
+ if(e.key==='Enter'&&e.target.id==='mapSearchInput'){e.preventDefault();fetchMapPoints({keyword:e.target.value||''})}
  if(e.key==='Enter'&&e.target.id==='busSearchInput'){e.preventDefault();searchBusStations(e.target.value||'')}
  if(e.key==='Enter'&&e.target.id==='subwaySearchInput'){e.preventDefault();fetchSubwayArrival(e.target.value||'')}
  if(e.key==='Enter'&&e.target.id==='neisSearchInput'){e.preventDefault();searchNeisSchool(e.target.value||'')}

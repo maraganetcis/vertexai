@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, extname } from 'node:path';
+import vm from 'node:vm';
 import { GoogleGenAI } from '@google/genai';
 
 const root = dirname(fileURLToPath(import.meta.url));
@@ -670,7 +671,26 @@ const SUBWAY_STATIONS = [
   { name: '범계', line: '4호선', lat: 37.3898, lon: 126.9508 },
   { name: '의정부', line: '1호선', lat: 37.7385, lon: 127.0459 },
   { name: '김포공항', line: '5호선 · 9호선 · 공항철도 · 서해선', lat: 37.5624, lon: 126.8010 },
-  { name: '부천', line: '1호선', lat: 37.4840, lon: 126.7827 }
+  { name: '부천', line: '1호선', lat: 37.4840, lon: 126.7827 },
+  { name: '부평', line: '1호선 · 인천1호선', lat: 37.4895, lon: 126.7248 },
+  { name: '인덕원', line: '4호선', lat: 37.4014, lon: 126.9766 },
+  { name: '평촌', line: '4호선', lat: 37.3943, lon: 126.9638 },
+  { name: '금정', line: '1호선 · 4호선', lat: 37.3722, lon: 126.9434 },
+  { name: '산본', line: '4호선', lat: 37.3581, lon: 126.9332 },
+  { name: '수내', line: '수인분당선', lat: 37.3785, lon: 127.1143 },
+  { name: '오리', line: '수인분당선', lat: 37.3398, lon: 127.1089 },
+  { name: '동천', line: '신분당선', lat: 37.3379, lon: 127.1029 },
+  { name: '수지구청', line: '신분당선', lat: 37.3227, lon: 127.0950 },
+  { name: '성복', line: '신분당선', lat: 37.3133, lon: 127.0801 },
+  { name: '상현', line: '신분당선', lat: 37.2977, lon: 127.0693 },
+  { name: '광교중앙', line: '신분당선', lat: 37.2886, lon: 127.0517 },
+  { name: '수원시청', line: '수인분당선', lat: 37.2619, lon: 127.0307 },
+  { name: '망포', line: '수인분당선', lat: 37.2458, lon: 127.0574 },
+  { name: '미사', line: '5호선', lat: 37.5610, lon: 127.1939 },
+  { name: '하남시청', line: '5호선', lat: 37.5420, lon: 127.2063 },
+  { name: '구리', line: '8호선 · 경의중앙선', lat: 37.6033, lon: 127.1438 },
+  { name: '대화', line: '3호선', lat: 37.6761, lon: 126.7476 },
+  { name: '정발산', line: '3호선', lat: 37.6595, lon: 126.7734 }
 ];
 
 function haversineKm(lat1, lon1, lat2, lon2) {
@@ -697,16 +717,49 @@ async function geocodePlace(query) {
       headers: { 'User-Agent': 'VertexStudentPlatform/1.0', 'Accept-Language': 'ko-KR,ko;q=0.9' },
       signal: AbortSignal.timeout(4000)
     });
-    if (!r.ok) return sub ? { name: `${sub.name}역`, lat: sub.lat, lon: sub.lon } : null;
-    const arr = await r.json();
-    if (Array.isArray(arr) && arr[0]) {
-      return {
-        name: String(arr[0].name || q),
-        displayName: String(arr[0].display_name || q),
-        lat: Number(arr[0].lat),
-        lon: Number(arr[0].lon),
-        source: 'nominatim'
-      };
+    if (r.ok) {
+      const arr = await r.json();
+      if (Array.isArray(arr) && arr[0]) {
+        return {
+          name: String(arr[0].name || q),
+          displayName: String(arr[0].display_name || q),
+          lat: Number(arr[0].lat),
+          lon: Number(arr[0].lon),
+          source: 'nominatim'
+        };
+      }
+    }
+  } catch {}
+  try {
+    const photonUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=3`;
+    const pr = await fetch(photonUrl, { signal: AbortSignal.timeout(4000) });
+    if (pr.ok) {
+      const pj = await pr.json();
+      const feat = (pj?.features || []).find(f => {
+        const [lon, lat] = f?.geometry?.coordinates || [];
+        return Number.isFinite(lat) && Number.isFinite(lon) && lat >= 33 && lat <= 39 && lon >= 124 && lon <= 132;
+      }) || pj?.features?.[0];
+      if (feat?.geometry?.coordinates) {
+        const [lon, lat] = feat.geometry.coordinates;
+        return {
+          name: String(feat.properties?.name || q),
+          displayName: String(feat.properties?.name || q),
+          lat: Number(lat),
+          lon: Number(lon),
+          source: 'photon'
+        };
+      }
+    }
+  } catch {}
+  try {
+    const omUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=3&language=ko&format=json`;
+    const or = await fetch(omUrl, { signal: AbortSignal.timeout(4000) });
+    if (or.ok) {
+      const oj = await or.json();
+      const hit = (oj?.results || []).find(x => x.country_code === 'KR') || oj?.results?.[0];
+      if (hit && Number.isFinite(hit.latitude) && Number.isFinite(hit.longitude)) {
+        return { name: String(hit.name || q), displayName: String(hit.name || q), lat: Number(hit.latitude), lon: Number(hit.longitude), source: 'open-meteo' };
+      }
     }
   } catch {}
   return sub ? { name: `${sub.name}역`, lat: sub.lat, lon: sub.lon } : null;
@@ -733,30 +786,655 @@ const SUBWAY_LINE_META = {
   '1032': { name: 'GTX-A', color: '#9A6292' }
 };
 
-async function fetchSubwayLiveList(stationName, subKey) {
-  if (!subKey || !stationName) return [];
-  const normalized = stationName.length > 1 && stationName.endsWith('역') ? stationName.slice(0, -1) : stationName;
-  const sUrl = `http://swopenAPI.seoul.go.kr/api/subway/${encodeURIComponent(subKey)}/json/realtimeStationArrival/0/12/${encodeURIComponent(normalized)}`;
-  const r = await fetch(sUrl, { signal: AbortSignal.timeout(4500) });
-  const data = await r.json().catch(() => null);
-  const rawArr = Array.isArray(data?.realtimeArrivalList) ? data.realtimeArrivalList : [];
-  return rawArr.map(item => {
-    const meta = SUBWAY_LINE_META[String(item.subwayId || '')] || { name: `${item.subwayId || '노선'}`, color: '#0284c7' };
+function normalizeDataGoKey(rawKey) {
+  const k = String(rawKey || '').trim();
+  if (!k) return '';
+  // If user pasted an already URL-encoded key from data.go.kr (contains %2B, %2F, %3D), keep as-is
+  return /%[0-9A-Fa-f]{2}/.test(k) ? k : encodeURIComponent(k);
+}
+
+function mercatorToWgs84(xRaw, yRaw) {
+  const x = Number(xRaw);
+  const y = Number(yRaw);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || (Math.abs(x) < 180 && Math.abs(y) < 90)) {
+    return { lat: Number.isFinite(y) ? y : null, lon: Number.isFinite(x) ? x : null };
+  }
+  const lon = (x / 20037508.34) * 180;
+  const lat = (Math.atan(Math.exp((y / 20037508.34) * 180 * (Math.PI / 180))) * 360) / Math.PI - 90;
+  return { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) };
+}
+
+let gbisSession = { cookie: '', fetchedAt: 0 };
+
+async function getGbisCookie(force = false) {
+  const now = Date.now();
+  if (!force && gbisSession.cookie && now - gbisSession.fetchedAt < 12 * 60_000) {
+    return gbisSession.cookie;
+  }
+  const res = await fetch('https://www.gbis.go.kr/gbis2014/schBus.action', {
+    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+    signal: AbortSignal.timeout(5000)
+  });
+  const setCookies = typeof res.headers.getSetCookie === 'function'
+    ? res.headers.getSetCookie()
+    : (res.headers.get('set-cookie') ? [res.headers.get('set-cookie')] : []);
+  const cookie = setCookies.map(c => String(c).split(';')[0]).filter(Boolean).join('; ');
+  if (cookie) {
+    gbisSession = { cookie, fetchedAt: now };
+  }
+  return gbisSession.cookie;
+}
+
+async function callGbisApi(paramsObj) {
+  const body = new URLSearchParams(paramsObj).toString();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const cookie = await getGbisCookie(attempt > 0);
+    const res = await fetch('https://www.gbis.go.kr/gbis2014/schBusAPI.action', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Referer': 'https://www.gbis.go.kr/gbis2014/schBus.action',
+        'X-Requested-With': 'XMLHttpRequest',
+        ...(cookie ? { Cookie: cookie } : {})
+      },
+      body,
+      signal: AbortSignal.timeout(5500)
+    });
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    if (res.ok && json && json.success !== false && json.result) {
+      return json.result;
+    }
+    if (attempt === 0) {
+      gbisSession = { cookie: '', fetchedAt: 0 };
+      continue;
+    }
+    throw new Error(json?.result?.msg || `GBIS HTTP ${res.status}`);
+  }
+  throw new Error('GBIS 연결 실패');
+}
+
+async function searchGbisStations(keyword) {
+  const result = await callGbisApi({
+    cmd: 'searchAllJson',
+    searchKeyword: keyword,
+    pageOfRoute: '1',
+    pageOfBus: '1',
+    pageOfSubway: '1',
+    pageOfPOI: '1',
+    searchGubun: 'all',
+    routeNameType: 'all'
+  });
+  const list = Array.isArray(result?.busStation?.list) ? result.busStation.list : [];
+  return list.map(st => {
+    const { lat, lon } = mercatorToWgs84(st.lon, st.lat);
     return {
-      subwayId: String(item.subwayId || ''),
-      lineName: meta.name,
-      lineColor: meta.color,
-      stationName: String(item.statnNm || normalized),
-      updnLine: String(item.updnLine || ''),
-      trainLineNm: String(item.trainLineNm || ''),
-      bstatnNm: String(item.bstatnNm || ''),
-      arvlMsg2: String(item.arvlMsg2 || ''),
-      arvlMsg3: String(item.arvlMsg3 || ''),
-      barvlDt: Number(item.barvlDt) || 0,
-      btrainSttus: String(item.btrainSttus || '일반'),
-      lstcarAt: String(item.lstcarAt || '0') === '1'
+      stationId: String(st.stationId || ''),
+      stationName: String(st.stationNm || ''),
+      regionName: String(st.districtGnm || '경기'),
+      mobileNo: String(st.stationNo || ''),
+      ...(lat != null && lon != null ? { lat, lon } : {})
     };
-  }).sort((a, b) => a.barvlDt - b.barvlDt);
+  }).filter(st => st.stationId);
+}
+
+function mapBusArrivalItem(item) {
+  return {
+    routeId: String(item.routeId || ''),
+    routeName: String(item.routeName || ''),
+    routeDestName: String(item.routeDestName || ''),
+    routeTypeCd: String(item.routeTypeCd || ''),
+    routeTypeName: String(item.routeTypeName || ''),
+    flag: String(item.flag || ''),
+    predictTime1: item.predictTime1 !== '' && item.predictTime1 != null && Number.isFinite(Number(item.predictTime1)) ? Number(item.predictTime1) : null,
+    predictTime2: item.predictTime2 !== '' && item.predictTime2 != null && Number.isFinite(Number(item.predictTime2)) ? Number(item.predictTime2) : null,
+    locationNo1: item.locationNo1 !== '' && item.locationNo1 != null && Number.isFinite(Number(item.locationNo1)) ? Number(item.locationNo1) : null,
+    locationNo2: item.locationNo2 !== '' && item.locationNo2 != null && Number.isFinite(Number(item.locationNo2)) ? Number(item.locationNo2) : null,
+    stationNm1: String(item.stationNm1 || ''),
+    remainSeatCnt1: item.remainSeatCnt1 !== '' && item.remainSeatCnt1 != null && Number(item.remainSeatCnt1) >= 0 ? Number(item.remainSeatCnt1) : null,
+    remainSeatCnt2: item.remainSeatCnt2 !== '' && item.remainSeatCnt2 != null && Number(item.remainSeatCnt2) >= 0 ? Number(item.remainSeatCnt2) : null,
+    plateNo1: String(item.plateNo1 || ''),
+    lowPlate1: String(item.lowPlate1 || '') === '1'
+  };
+}
+
+async function fetchGbisArrivals(stationId) {
+  const result = await callGbisApi({
+    cmd: 'searchBusStationJson',
+    stationId: String(stationId)
+  });
+  const rawArr = Array.isArray(result?.busArrivalInfo) ? result.busArrivalInfo : [];
+  const arrivals = rawArr
+    .map(mapBusArrivalItem)
+    .filter(a => a.routeName)
+    .sort((a, b) => (a.predictTime1 ?? 999) - (b.predictTime1 ?? 999));
+  const stationName = String(result?.stationNm || '');
+  const nowKst = new Date(Date.now() + 9 * 3600000).toISOString().replace('T', ' ').slice(0, 19);
+  return {
+    stationName,
+    queryTime: nowKst,
+    arrivals,
+    routeCount: Array.isArray(result?.busStationInfo) ? result.busStationInfo.length : 0
+  };
+}
+
+const busRouteStaticCache = new Map();
+const busRouteLiveCache = new Map();
+
+function mapGbisRouteStops(rawList, direction) {
+  const arr = Array.isArray(rawList) ? rawList : [];
+  return arr.map((st, idx) => {
+    const { lat, lon } = mercatorToWgs84(st.lon, st.lat);
+    return {
+      seq: idx + 1,
+      stationSeq: Number(st.stationSeq ?? idx) || idx,
+      direction,
+      stationId: String(st.stationId || ''),
+      stationName: String(st.stationNm || ''),
+      mobileNo: String(st.stationNo || st.mobileNoSi || ''),
+      region: String(st.gnm || ''),
+      centerYn: String(st.centerYn || '') === 'Y',
+      lat,
+      lon
+    };
+  }).filter(s => s.stationId);
+}
+
+async function fetchGbisBusRoute(routeId) {
+  const id = String(routeId || '').trim();
+  if (!id) throw new Error('routeId가 필요합니다.');
+  const now = Date.now();
+  const liveCached = busRouteLiveCache.get(id);
+  if (liveCached && now - liveCached.fetchedAt < 8_000) {
+    return liveCached.data;
+  }
+
+  const result = await callGbisApi({
+    cmd: 'searchRouteJson',
+    routeId: id
+  });
+
+  const gg = result?.gg || {};
+  const routeRaw = gg.route || {};
+  let staticInfo = busRouteStaticCache.get(id);
+  if (!staticInfo || now - staticInfo.fetchedAt > 600_000) {
+    const upStops = mapGbisRouteStops(gg.up?.list || gg.up, 'up');
+    const downStops = mapGbisRouteStops(gg.down?.list || gg.down, 'down');
+    staticInfo = {
+      fetchedAt: now,
+      route: {
+        routeId: String(routeRaw.routeId || id),
+        routeName: String(routeRaw.routeNm || routeRaw.routeName || ''),
+        routeTypeCd: String(gg.routeTypeCd || routeRaw.routeTypeCd || ''),
+        region: String(routeRaw.region || routeRaw.adminNm || ''),
+        companyNm: String(routeRaw.companyNm || ''),
+        upFirstTime: String(routeRaw.upFirstTime || ''),
+        upLastTime: String(routeRaw.upLastTime || ''),
+        downFirstTime: String(routeRaw.downFirstTime || ''),
+        downLastTime: String(routeRaw.downLastTime || ''),
+        npeekAlloc: String(routeRaw.npeekAlloc || ''),
+        turnSeq: Number(routeRaw.turnSeq) || 0
+      },
+      upStops,
+      downStops
+    };
+    if (busRouteStaticCache.size >= 80) {
+      const oldest = busRouteStaticCache.keys().next().value;
+      if (oldest) busRouteStaticCache.delete(oldest);
+    }
+    busRouteStaticCache.set(id, staticInfo);
+  }
+
+  const upById = new Map(staticInfo.upStops.map((s, idx) => [s.stationId, { ...s, idx }]));
+  const downById = new Map(staticInfo.downStops.map((s, idx) => [s.stationId, { ...s, idx }]));
+  const rawRealTime = Array.isArray(result?.realTime?.list) ? result.realTime.list : [];
+  const densityLabelMap = { '1': '여유', '2': '보통', '3': '혼잡' };
+
+  const buses = rawRealTime.map(b => {
+    const rawDir = String(b.busDirList?.[0] || '').toUpperCase();
+    const fromId = String(b.fromStationId || '');
+    const toId = String(b.toStationId || '');
+    let direction = rawDir === 'D' ? 'down' : rawDir === 'U' ? 'up' : '';
+    if (!direction) {
+      direction = upById.has(fromId) || upById.has(toId) ? 'up' : 'down';
+    }
+    const dirMap = direction === 'down' ? downById : upById;
+    const fromStop = dirMap.get(fromId) || upById.get(fromId) || downById.get(fromId) || null;
+    const toStop = dirMap.get(toId) || upById.get(toId) || downById.get(toId) || null;
+    let { lat, lon } = mercatorToWgs84(b.busXList?.[0], b.busYList?.[0]);
+    if ((lat == null || lon == null) && fromStop) {
+      lat = fromStop.lat;
+      lon = fromStop.lon;
+    }
+    const seatNum = b.seat !== '' && b.seat != null && Number(b.seat) > 0 ? Number(b.seat) : null;
+    const density = String(b.density || '');
+    return {
+      vehId: String(b.vehId || ''),
+      plateNo: String(b.busNo?.[0] || ''),
+      routeName: String(b.routeNm || staticInfo.route.routeName || ''),
+      direction,
+      fromStationId: fromId,
+      toStationId: toId,
+      fromStationName: fromStop?.stationName || '',
+      toStationName: toStop?.stationName || '',
+      stopIndex: fromStop ? fromStop.idx : (toStop ? Math.max(0, toStop.idx - 1) : -1),
+      lat,
+      lon,
+      lowPlate: String(b.lowPlate || '') === '1' || String(b.lowBusYn?.[0] || '') === 'Y',
+      remainSeatCnt: seatNum,
+      density,
+      densityLabel: densityLabelMap[density] || ''
+    };
+  });
+
+  const nowKst = new Date(now + 9 * 3600000).toISOString().replace('T', ' ').slice(0, 19);
+  const data = {
+    route: staticInfo.route,
+    upStops: staticInfo.upStops,
+    downStops: staticInfo.downStops,
+    buses,
+    queryTime: nowKst
+  };
+  if (busRouteLiveCache.size >= 80) {
+    const oldest = busRouteLiveCache.keys().next().value;
+    if (oldest) busRouteLiveCache.delete(oldest);
+  }
+  busRouteLiveCache.set(id, { fetchedAt: now, data });
+  return data;
+}
+
+let metroCatalogCache = { fetchedAt: 0, lines: null, stationNames: new Set() };
+let smssTrainsCache = { fetchedAt: 0, trains: [] };
+
+const SMSS_LINE_DEFS = [
+  { key: '2-1', subwayId: '1001', lineName: '1호선', color: '#0052A4' },
+  { key: '3-2', subwayId: '1002', lineName: '2호선', color: '#00A84D' },
+  { key: '4-3', subwayId: '1003', lineName: '3호선', color: '#EF7C1C' },
+  { key: '5-4', subwayId: '1004', lineName: '4호선', color: '#00A5DE' },
+  { key: '6-5', subwayId: '1005', lineName: '5호선', color: '#996CAC' },
+  { key: '7-6', subwayId: '1006', lineName: '6호선', color: '#CD7C2F' },
+  { key: '8-7', subwayId: '1007', lineName: '7호선', color: '#747F00' },
+  { key: '9-8', subwayId: '1008', lineName: '8호선', color: '#E6186C' }
+];
+
+const SUBWAY_NAME_ALIASES = {
+  '서울': '서울역',
+  '이수': '총신대입구',
+  '총신대입구(이수)': '총신대입구',
+  '성신여대': '성신여대입구',
+  '서울대': '서울대입구',
+  '홍대': '홍대입구',
+  '건대': '건대입구',
+  '동대문역사': '동대문역사문화공원',
+  '신촌(지하)': '신촌'
+};
+
+function cleanSubwayName(raw) {
+  let s = String(raw || '').replace(/\s+/g, '').replace(/\([^)]*\)/g, '');
+  if (s.length > 1 && s.endsWith('역') && s !== '서울역') {
+    s = s.slice(0, -1);
+  }
+  return SUBWAY_NAME_ALIASES[s] || s;
+}
+
+async function getSeoulMetroCatalog() {
+  const now = Date.now();
+  if (metroCatalogCache.lines && now - metroCatalogCache.fetchedAt < 12 * 3600_000) {
+    return metroCatalogCache;
+  }
+  const r = await fetch('http://www.seoulmetro.co.kr/kr/getLineData.do', {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+    signal: AbortSignal.timeout(6000)
+  });
+  if (!r.ok) throw new Error(`getLineData HTTP ${r.status}`);
+  const js = await r.text();
+  const sandbox = {};
+  vm.runInNewContext(js + '; this.__lines = lines;', sandbox, { timeout: 600 });
+  const rawLines = sandbox.__lines || {};
+  const lines = {};
+  const stationNames = new Set();
+
+  for (const [key, def] of Object.entries(rawLines)) {
+    const stations = Array.isArray(def?.stations)
+      ? def.stations
+          .filter(s => s && s['station-cd'] && s['station-nm'])
+          .map(s => {
+            const rawNm = String(s['station-nm']).replace(/\s+/g, '');
+            const cleanNm = cleanSubwayName(rawNm);
+            stationNames.add(cleanNm);
+            return { cd: String(s['station-cd']).trim(), name: rawNm, cleanName: cleanNm };
+          })
+      : [];
+    lines[key] = {
+      label: String(def?.attr?.['data-label'] || key),
+      stations
+    };
+  }
+  metroCatalogCache = { fetchedAt: now, lines, stationNames };
+  return metroCatalogCache;
+}
+
+async function getSmssTrains() {
+  const now = Date.now();
+  if (smssTrainsCache.trains.length && now - smssTrainsCache.fetchedAt < 10_000) {
+    return smssTrainsCache.trains;
+  }
+  const r = await fetch('https://smss.seoulmetro.co.kr/traininfo/traininfoUserMap.do', {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+    signal: AbortSignal.timeout(6000)
+  });
+  if (!r.ok) throw new Error(`SMSS HTTP ${r.status}`);
+  const html = await r.text();
+  const trains = [];
+  for (const m of html.matchAll(/<div[^>]*class="T([^"]+)_v2[^"]*"[^>]*title="([^"]+)"[^>]*data-statnTcd="([^"]*)"/gs)) {
+    const [stationCd, statusFlag, dirFlag] = m[1].split('_');
+    const title = m[2].replace(/\s+/g, ' ').trim();
+    const destCdRaw = String(m[3] || '').trim();
+    const destCd = destCdRaw.replace(/_E$/, '');
+    const titleMatch = title.match(/^(\S+열차)\s+(\S+)\s+(도착|출발|진입|접근|이동)\s+(.+)$/);
+    trains.push({
+      stationCd,
+      statusFlag,
+      dirFlag,
+      destCd,
+      isExpress: destCdRaw.endsWith('_E') || title.includes('급행'),
+      trainNo: titleMatch ? titleMatch[1] : '',
+      curStation: titleMatch ? titleMatch[2] : '',
+      statusWord: titleMatch ? titleMatch[3] : '운행',
+      destLabel: titleMatch ? titleMatch[4] : title
+    });
+  }
+  if (trains.length) {
+    smssTrainsCache = { fetchedAt: now, trains };
+  }
+  return trains;
+}
+
+function getLinePathsForMatch(lineKey, lineStations) {
+  const codes = lineStations.map(s => s.cd);
+  if (lineKey === '2-1') {
+    const trunk = ['1919','1918','1917','1916','1915','1914','1913','1912','1911','1910','1909','1908','1907','1906','1905','1904','1903','1902','1901','1022','1021','1020','1019','1018','1017','1016','1015','0158','0157','0156','0159','0155','0154','0153','0152','0151','0150','1002','1003','1004','1005','1032','1006','1007','1701'];
+    return {
+      mode: 'branched',
+      upDir: '1',
+      downDir: '2',
+      branches: [
+        [...trunk, '1813','1801','1802','1821','1803','1814','1804','1822','1805','1815','1806','1807','1808','1816','1809','1823','1810','1817','1811','1812'],
+        [...trunk, '1702','1714','1703','1750'],
+        [...trunk, '1702','1714','1703','1704','1705','1706','1707','1708','1709','1729','1710','1711','1712','1713','1715','1716','1749'],
+        [...trunk, '1702','1714','1703','1704','1705','1706','1707','1708','1709','1729','1710','1711','1712','1713','1715','1716','1717','1718','1719','1720','1721','1722','1723','1724','1725','1726','1727','1728','1401','1402','1403','1404','1405','1407','1408']
+      ]
+    };
+  }
+  if (lineKey === '3-2') {
+    const loop = Array.from({ length: 43 }, (_, i) => `02${String(i + 1).padStart(2, '0')}`);
+    return {
+      mode: 'line2',
+      loop,
+      branches: [
+        ['0211','0244','0245','0250','0246'],
+        ['0234','0247','0248','0249','0200']
+      ]
+    };
+  }
+  if (lineKey === '4-3' || lineKey === '5-4' || lineKey === '9-8') {
+    return {
+      mode: 'linear',
+      upDir: lineKey === '9-8' ? '0' : '1',
+      downDir: lineKey === '9-8' ? '1' : '2',
+      seq: codes
+    };
+  }
+  if (lineKey === '6-5') {
+    const trunk = codes.slice(0, codes.indexOf('2549') + 1);
+    const hanam = ['2550','2551','2552','2553','2554','2562','2563','2564','2565','2566'];
+    const macheon = ['2555','2556','2557','2558','2559','2560','2561'];
+    return {
+      mode: 'branched',
+      upDir: '0',
+      downDir: '1',
+      branches: [
+        [...trunk, ...hanam],
+        [...trunk, ...macheon]
+      ]
+    };
+  }
+  if (lineKey === '7-6') {
+    // getLineData.do order: 2649..2617 -> 2611 -> 2612..2616
+    const idx2611 = codes.indexOf('2611');
+    const trunkAsc = codes.slice(0, idx2611 + 1).reverse(); // 2611 -> 2617 -> ... -> 2649
+    const loopPart = ['2612','2613','2614','2615','2616'];
+    return {
+      mode: 'line6',
+      trunkAsc, // 2611 .. 2649
+      loopPart  // 2612 .. 2616
+    };
+  }
+  if (lineKey === '8-7') {
+    // getLineData.do order: 3763(석남) .. 2711(장암); dir0 goes to 2711, dir1 goes to 3763
+    return {
+      mode: 'linear',
+      upDir: '0',
+      downDir: '1',
+      seq: [...codes].reverse() // 2711(장암) -> ... -> 3763(석남)
+    };
+  }
+  return { mode: 'linear', upDir: '1', downDir: '2', seq: codes };
+}
+
+function computeTrainHops(topo, train, targetCd) {
+  const { stationCd, dirFlag, destCd, statusWord } = train;
+  const departedCurrent = statusWord === '출발' || statusWord === '이동';
+
+  if (topo.mode === 'line2') {
+    const loop = topo.loop;
+    const tIdx = loop.indexOf(stationCd);
+    const targetLoopIdx = loop.indexOf(targetCd);
+    if (tIdx !== -1 && targetLoopIdx !== -1) {
+      if (dirFlag === '1') {
+        const hops = (targetLoopIdx - tIdx + loop.length) % loop.length;
+        if (hops === 0 && departedCurrent) return null;
+        if (hops <= 12) return { hops, updn: '내선' };
+      } else if (dirFlag === '2') {
+        const hops = (tIdx - targetLoopIdx + loop.length) % loop.length;
+        if (hops === 0 && departedCurrent) return null;
+        if (hops <= 12) return { hops, updn: '외선' };
+      }
+    }
+    for (const br of topo.branches) {
+      const bi = br.indexOf(stationCd);
+      const ti = br.indexOf(targetCd);
+      if (bi !== -1 && ti !== -1) {
+        if (dirFlag === '1' && bi <= ti) {
+          const hops = ti - bi;
+          if (hops === 0 && departedCurrent) return null;
+          return { hops, updn: '내선/지선' };
+        }
+        if (dirFlag === '2' && bi >= ti) {
+          const hops = bi - ti;
+          if (hops === 0 && departedCurrent) return null;
+          return { hops, updn: '외선/지선' };
+        }
+      }
+    }
+    return null;
+  }
+
+  if (topo.mode === 'line6') {
+    const { trunkAsc, loopPart } = topo;
+    if (dirFlag === '0') {
+      // 응암순환 방면: 2649 -> ... -> 2617 -> 2611 -> 2612 -> 2613 -> 2614 -> 2615 -> 2616 -> 2611
+      const path0 = [...[...trunkAsc].reverse(), ...loopPart, '2611'];
+      const tIdx = path0.indexOf(stationCd);
+      const targetIdx = path0.indexOf(targetCd);
+      if (tIdx !== -1 && targetIdx !== -1 && tIdx <= targetIdx) {
+        const hops = targetIdx - tIdx;
+        if (hops === 0 && departedCurrent) return null;
+        if (hops <= 12) return { hops, updn: '상행(응암순환)' };
+      }
+      // Also wrap around loop if both in loopPart
+      const li = loopPart.indexOf(stationCd);
+      const lTarget = loopPart.indexOf(targetCd);
+      if (li !== -1 && lTarget !== -1) {
+        const fullLoop = ['2611', ...loopPart];
+        const fi = fullLoop.indexOf(stationCd);
+        const ft = fullLoop.indexOf(targetCd);
+        const hops = (ft - fi + fullLoop.length) % fullLoop.length;
+        if (hops === 0 && departedCurrent) return null;
+        if (hops <= 6) return { hops, updn: '상행(응암순환)' };
+      }
+      return null;
+    }
+    if (dirFlag === '1') {
+      // 봉화산/신내 방면: (loopPart) -> 2611 -> 2617 -> ... -> 2649
+      const ti = trunkAsc.indexOf(stationCd);
+      const tTarget = trunkAsc.indexOf(targetCd);
+      if (ti !== -1 && tTarget !== -1 && ti <= tTarget) {
+        const hops = tTarget - ti;
+        if (hops === 0 && departedCurrent) return null;
+        if (hops <= 12) return { hops, updn: '하행(신내방면)' };
+      }
+      return null;
+    }
+    return null;
+  }
+
+  const sequences = topo.mode === 'branched' ? topo.branches : [topo.seq];
+  let best = null;
+  for (const seq of sequences) {
+    const tIdx = seq.indexOf(stationCd);
+    const targetIdx = seq.indexOf(targetCd);
+    if (tIdx === -1 || targetIdx === -1) continue;
+    // Check destination compatibility when destCd is known on this line
+    if (destCd && !destCd.startsWith('88_') && seq.some(c => c === destCd) === false) {
+      continue;
+    }
+    if (dirFlag === topo.upDir && tIdx >= targetIdx) {
+      const hops = tIdx - targetIdx;
+      if (hops === 0 && departedCurrent) continue;
+      if (destCd) {
+        const dIdx = seq.indexOf(destCd);
+        if (dIdx !== -1 && dIdx > targetIdx) continue;
+      }
+      if (hops <= 12 && (!best || hops < best.hops)) {
+        best = { hops, updn: '상행' };
+      }
+    } else if (dirFlag === topo.downDir && tIdx <= targetIdx) {
+      const hops = targetIdx - tIdx;
+      if (hops === 0 && departedCurrent) continue;
+      if (destCd) {
+        const dIdx = seq.indexOf(destCd);
+        if (dIdx !== -1 && dIdx < targetIdx) continue;
+      }
+      if (hops <= 12 && (!best || hops < best.hops)) {
+        best = { hops, updn: '하행' };
+      }
+    }
+  }
+  return best;
+}
+
+async function fetchSmssSubwayArrivals(rawStation) {
+  const targetClean = cleanSubwayName(rawStation);
+  const [catalog, trains] = await Promise.all([getSeoulMetroCatalog(), getSmssTrains()]);
+  const arrivals = [];
+  const matchedLines = [];
+  const otherLines = [];
+
+  for (const [key, lineObj] of Object.entries(catalog.lines)) {
+    const found = lineObj.stations.find(s => s.cleanName === targetClean || s.name === targetClean);
+    if (!found) continue;
+    const smssDef = SMSS_LINE_DEFS.find(d => d.key === key);
+    if (!smssDef) {
+      otherLines.push(lineObj.label);
+      continue;
+    }
+    matchedLines.push(smssDef.lineName);
+    const topo = getLinePathsForMatch(key, lineObj.stations);
+    const lineTrains = [];
+    for (const tr of trains) {
+      const hit = computeTrainHops(topo, tr, found.cd);
+      if (!hit) continue;
+      const offsetSec = tr.statusWord === '도착' ? 20 : tr.statusWord === '진입' ? 40 : tr.statusWord === '접근' ? 60 : 90;
+      const estSec = hit.hops === 0 ? offsetSec : hit.hops * 120 - (tr.statusWord === '이동' || tr.statusWord === '출발' ? 35 : 0);
+      const estMin = Math.max(1, Math.round(estSec / 60));
+      const msg2 = hit.hops === 0
+        ? `당역 ${tr.statusWord}`
+        : hit.hops === 1
+          ? `전역 ${tr.statusWord} (약 ${estMin}분)`
+          : `${hit.hops}개 역 전 (약 ${estMin}분)`;
+      const bstatnNm = tr.destLabel.replace(/행$/, '').trim();
+      lineTrains.push({
+        subwayId: smssDef.subwayId,
+        lineName: smssDef.lineName,
+        lineColor: smssDef.color,
+        stationName: found.name,
+        updnLine: hit.updn,
+        trainLineNm: `${tr.destLabel}${tr.trainNo ? ` (${tr.trainNo})` : ''}`,
+        bstatnNm,
+        arvlMsg2: msg2,
+        arvlMsg3: `${tr.curStation} ${tr.statusWord}`,
+        barvlDt: Math.max(15, estSec),
+        btrainSttus: tr.isExpress ? '급행' : '일반',
+        lstcarAt: false
+      });
+    }
+    // Keep closest 3 per direction on this line
+    const byDir = new Map();
+    for (const item of lineTrains.sort((a, b) => a.barvlDt - b.barvlDt)) {
+      const list = byDir.get(item.updnLine) || [];
+      if (list.length < 3) {
+        list.push(item);
+        byDir.set(item.updnLine, list);
+      }
+    }
+    for (const list of byDir.values()) arrivals.push(...list);
+  }
+
+  return {
+    station: targetClean,
+    arrivals: arrivals.sort((a, b) => a.barvlDt - b.barvlDt),
+    matchedLines: [...new Set(matchedLines)],
+    otherLines: [...new Set(otherLines)]
+  };
+}
+
+async function fetchSubwayLiveList(stationName, subKey) {
+  if (!stationName) return [];
+  const normalized = stationName.length > 1 && stationName.endsWith('역') ? stationName.slice(0, -1) : stationName;
+  const effectiveKey = subKey || (normalized === '서울' ? 'sample' : '');
+  if (effectiveKey) {
+    try {
+      const limit = effectiveKey === 'sample' ? 5 : 12;
+      const sUrl = `http://swopenAPI.seoul.go.kr/api/subway/${normalizeDataGoKey(effectiveKey)}/json/realtimeStationArrival/0/${limit}/${encodeURIComponent(normalized)}`;
+      const r = await fetch(sUrl, { signal: AbortSignal.timeout(4500) });
+      const data = await r.json().catch(() => null);
+      const rawArr = Array.isArray(data?.realtimeArrivalList) ? data.realtimeArrivalList : [];
+      if (rawArr.length) {
+        return rawArr.map(item => {
+          const meta = SUBWAY_LINE_META[String(item.subwayId || '')] || { name: `${item.subwayId || '노선'}`, color: '#0284c7' };
+          return {
+            subwayId: String(item.subwayId || ''),
+            lineName: meta.name,
+            lineColor: meta.color,
+            stationName: String(item.statnNm || normalized),
+            updnLine: String(item.updnLine || ''),
+            trainLineNm: String(item.trainLineNm || ''),
+            bstatnNm: String(item.bstatnNm || ''),
+            arvlMsg2: String(item.arvlMsg2 || ''),
+            arvlMsg3: String(item.arvlMsg3 || ''),
+            barvlDt: Number(item.barvlDt) || 0,
+            btrainSttus: String(item.btrainSttus || '일반'),
+            lstcarAt: String(item.lstcarAt || '0') === '1'
+          };
+        }).sort((a, b) => a.barvlDt - b.barvlDt);
+      }
+    } catch {}
+  }
+  const smss = await fetchSmssSubwayArrivals(stationName);
+  return smss.arrivals;
 }
 
 function parseCoordParam(val) {
@@ -793,7 +1471,21 @@ async function handleTransitRoute(req, res, urlObj) {
       };
     }).sort((a, b) => a.distanceMeters - b.distanceMeters).slice(0, 4);
 
-    const rankedBuses = VERIFIED_GYEONGGI_STATIONS.map(st => {
+    let busPool = [...VERIFIED_GYEONGGI_STATIONS];
+    const nearestPresetDist = Math.min(...busPool.map(st => haversineKm(lat, lon, st.lat, st.lon) * 1000));
+    if (nearestPresetDist > 3000 && rankedSubways[0]) {
+      try {
+        const dynamicQuery = address || `${rankedSubways[0].name}역`;
+        const gbisHits = await searchGbisStations(dynamicQuery);
+        for (const hit of gbisHits) {
+          if (hit.lat != null && hit.lon != null && !busPool.some(p => p.stationId === hit.stationId)) {
+            busPool.push(hit);
+          }
+        }
+      } catch {}
+    }
+
+    const rankedBuses = busPool.map(st => {
       const distKm = haversineKm(lat, lon, st.lat, st.lon);
       return {
         ...st,
@@ -804,7 +1496,7 @@ async function handleTransitRoute(req, res, urlObj) {
 
     const nearbySubways = await Promise.all(rankedSubways.map(async (st, idx) => {
       let arrivals = [];
-      if (idx < 2 && subKey) {
+      if (idx < 2) {
         try { arrivals = (await fetchSubwayLiveList(st.name, subKey)).slice(0, 6); } catch {}
       }
       return { ...st, arrivals };
@@ -812,20 +1504,23 @@ async function handleTransitRoute(req, res, urlObj) {
 
     const nearbyBuses = await Promise.all(rankedBuses.map(async (st, idx) => {
       let arrivals = [];
-      if (idx === 0 && busKey && st.distanceMeters <= 15000) {
-        try {
-          const aUrl = `https://apis.data.go.kr/6410000/busarrivalservice/v2/getBusArrivalListv2?serviceKey=${encodeURIComponent(busKey)}&stationId=${encodeURIComponent(st.stationId)}&format=json`;
-          const r = await fetch(aUrl, { signal: AbortSignal.timeout(4000) });
-          const d = await r.json().catch(() => null);
-          const raw = d?.response?.msgBody?.busArrivalList;
-          const arr = Array.isArray(raw) ? raw : (raw ? [raw] : []);
-          arrivals = arr.slice(0, 6).map(it => ({
-            routeName: String(it.routeName || ''),
-            routeDestName: String(it.routeDestName || ''),
-            predictTime1: it.predictTime1 !== '' && it.predictTime1 != null ? Number(it.predictTime1) : null,
-            locationNo1: it.locationNo1 !== '' && it.locationNo1 != null ? Number(it.locationNo1) : null
-          })).sort((a, b) => (a.predictTime1 ?? 999) - (b.predictTime1 ?? 999));
-        } catch {}
+      if (idx < 2 && st.distanceMeters <= 15000) {
+        if (busKey) {
+          try {
+            const aUrl = `https://apis.data.go.kr/6410000/busarrivalservice/v2/getBusArrivalListv2?serviceKey=${normalizeDataGoKey(busKey)}&stationId=${encodeURIComponent(st.stationId)}&format=json`;
+            const r = await fetch(aUrl, { signal: AbortSignal.timeout(4000) });
+            const d = await r.json().catch(() => null);
+            const raw = d?.response?.msgBody?.busArrivalList;
+            const arr = Array.isArray(raw) ? raw : (raw ? [raw] : []);
+            arrivals = arr.slice(0, 6).map(mapBusArrivalItem).sort((a, b) => (a.predictTime1 ?? 999) - (b.predictTime1 ?? 999));
+          } catch {}
+        }
+        if (!arrivals.length) {
+          try {
+            const gbis = await fetchGbisArrivals(st.stationId);
+            arrivals = gbis.arrivals.slice(0, 6);
+          } catch {}
+        }
       }
       return { ...st, arrivals };
     }));
@@ -835,6 +1530,104 @@ async function handleTransitRoute(req, res, urlObj) {
       center: { lat, lon, label: label || '현재 위치' },
       nearbySubways,
       nearbyBuses
+    });
+  }
+
+  if (action === 'map_points') {
+    let lat = parseCoordParam(urlObj.searchParams.get('lat'));
+    let lon = parseCoordParam(urlObj.searchParams.get('lon'));
+    let label = String(urlObj.searchParams.get('label') || '').trim();
+    const keyword = String(urlObj.searchParams.get('keyword') || '').trim();
+
+    let gbisPromise = null;
+    if (keyword) {
+      gbisPromise = searchGbisStations(keyword).catch(() => []);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+        const geo = await geocodePlace(keyword);
+        if (geo) {
+          lat = geo.lat;
+          lon = geo.lon;
+          label = label || geo.name || keyword;
+        }
+      }
+    }
+
+    const gbisByKeyword = gbisPromise ? await gbisPromise : [];
+    if ((!Number.isFinite(lat) || !Number.isFinite(lon)) && gbisByKeyword.length) {
+      const firstCoord = gbisByKeyword.find(s => Number.isFinite(s.lat) && Number.isFinite(s.lon));
+      if (firstCoord) {
+        lat = firstCoord.lat;
+        lon = firstCoord.lon;
+        label = label || firstCoord.stationName || keyword;
+      }
+    }
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+      lat = 37.5665;
+      lon = 126.9780;
+      label = label || '서울 중심';
+    }
+
+    const lineColorOf = (lineText) => {
+      const first = String(lineText || '').split('·')[0].trim();
+      const hit = Object.values(SUBWAY_LINE_META).find(m => m.name === first);
+      return hit?.color || '#0284c7';
+    };
+
+    const cleanKw = keyword.replace(/역$/, '').toLowerCase();
+    const rankedSubways = SUBWAY_STATIONS.map(st => {
+      const distKm = haversineKm(lat, lon, st.lat, st.lon);
+      const exactMatch = cleanKw && st.name.toLowerCase().includes(cleanKw);
+      return {
+        type: 'subway',
+        id: st.name,
+        name: st.name,
+        line: st.line,
+        color: lineColorOf(st.line),
+        lat: st.lat,
+        lon: st.lon,
+        distanceMeters: Math.round(distKm * 1000),
+        walkMinutes: Math.max(1, Math.round((distKm * 1000) / 68)),
+        _match: exactMatch ? 1 : 0
+      };
+    }).sort((a, b) => (b._match - a._match) || (a.distanceMeters - b.distanceMeters))
+      .filter((st, idx) => idx < 18 && (st._match || st.distanceMeters <= 18000 || idx < 8))
+      .map(({ _match, ...rest }) => rest);
+
+    let gbisExtra = [];
+    if (!gbisByKeyword.length && rankedSubways[0]) {
+      try {
+        gbisExtra = await searchGbisStations(`${rankedSubways[0].name}역`);
+      } catch {}
+    }
+
+    const busMap = new Map();
+    for (const st of [...gbisByKeyword, ...gbisExtra, ...VERIFIED_GYEONGGI_STATIONS]) {
+      if (!st?.stationId || !Number.isFinite(st.lat) || !Number.isFinite(st.lon)) continue;
+      if (!busMap.has(st.stationId)) {
+        const distKm = haversineKm(lat, lon, st.lat, st.lon);
+        busMap.set(st.stationId, {
+          type: 'bus',
+          stationId: st.stationId,
+          stationName: st.stationName,
+          regionName: st.regionName || '경기',
+          mobileNo: st.mobileNo || '',
+          lat: st.lat,
+          lon: st.lon,
+          distanceMeters: Math.round(distKm * 1000),
+          walkMinutes: Math.max(1, Math.round((distKm * 1000) / 68))
+        });
+      }
+    }
+
+    const buses = [...busMap.values()]
+      .sort((a, b) => a.distanceMeters - b.distanceMeters)
+      .slice(0, 24);
+
+    return sendJson(res, 200, {
+      configured: true,
+      center: { lat, lon, label: label || '선택 위치' },
+      subways: rankedSubways,
+      buses
     });
   }
 
@@ -933,76 +1726,99 @@ async function handleTransitRoute(req, res, urlObj) {
 
   if (action === 'subway') {
     const subKey = process.env.SEOUL_SUBWAY_API_KEY || '';
-    if (!subKey) {
-      return sendJson(res, 503, {
-        configured: false,
-        error: '서울시 지하철 API 키(SEOUL_SUBWAY_API_KEY)가 서버에 설정되지 않았습니다.'
-      });
-    }
     const rawStation = (urlObj.searchParams.get('station') || '').trim();
     if (!rawStation) {
       return sendJson(res, 400, { error: '조회할 지하철역 이름을 입력해 주세요.' });
     }
     // Seoul Open API expects e.g. "강남", "서울", "신촌" without trailing "역"
     const normalized = rawStation.length > 1 && rawStation.endsWith('역') ? rawStation.slice(0, -1) : rawStation;
-    try {
-      const fetchSub = async (name) => {
-        const sUrl = `http://swopenAPI.seoul.go.kr/api/subway/${encodeURIComponent(subKey)}/json/realtimeStationArrival/0/20/${encodeURIComponent(name)}`;
-        const r = await fetch(sUrl, { signal: AbortSignal.timeout(5000) });
-        const text = await r.text();
-        let data = null;
-        try { data = JSON.parse(text); } catch {}
-        return { ok: r.ok, status: r.status, data };
-      };
-      let result = await fetchSub(normalized);
-      if ((!result.data?.realtimeArrivalList?.length) && normalized !== rawStation) {
-        const retry = await fetchSub(rawStation);
-        if (retry.data?.realtimeArrivalList?.length) result = retry;
-      }
-      const payload = result.data;
-      if (!result.ok || !payload) {
-        recordError('subway', result.status || 502, `HTTP ${result.status}`);
-        return sendJson(res, 502, { error: '서울시 지하철 API 응답을 해석하지 못했습니다.' });
-      }
-      const code = payload.errorMessage?.code || payload.CODE || '';
-      if (code && code !== 'INFO-000') {
-        const msg = payload.errorMessage?.message || payload.MESSAGE || '조회 결과 없음';
-        if (code === 'INFO-200') {
+    const effectiveKey = subKey || (normalized === '서울' ? 'sample' : '');
+
+    if (effectiveKey) {
+      try {
+        const fetchSub = async (name) => {
+          const limit = effectiveKey === 'sample' ? 5 : 20;
+          const sUrl = `http://swopenAPI.seoul.go.kr/api/subway/${normalizeDataGoKey(effectiveKey)}/json/realtimeStationArrival/0/${limit}/${encodeURIComponent(name)}`;
+          const r = await fetch(sUrl, { signal: AbortSignal.timeout(5000) });
+          const text = await r.text();
+          let data = null;
+          try { data = JSON.parse(text); } catch {}
+          return { ok: r.ok, status: r.status, data };
+        };
+        let result = await fetchSub(normalized);
+        if ((!result.data?.realtimeArrivalList?.length) && normalized !== rawStation) {
+          const retry = await fetchSub(rawStation);
+          if (retry.data?.realtimeArrivalList?.length) result = retry;
+        }
+        const payload = result.data;
+        const code = payload?.errorMessage?.code || payload?.CODE || '';
+        if (result.ok && payload && (!code || code === 'INFO-000')) {
+          const rawArr = Array.isArray(payload.realtimeArrivalList) ? payload.realtimeArrivalList : [];
+          const arrivals = rawArr.map(item => {
+            const meta = SUBWAY_LINE_META[String(item.subwayId || '')] || { name: `${item.subwayId || '노선'}`, color: '#0284c7' };
+            return {
+              subwayId: String(item.subwayId || ''),
+              lineName: meta.name,
+              lineColor: meta.color,
+              stationName: String(item.statnNm || normalized),
+              updnLine: String(item.updnLine || ''),
+              trainLineNm: String(item.trainLineNm || ''),
+              bstatnNm: String(item.bstatnNm || ''),
+              arvlMsg2: String(item.arvlMsg2 || ''),
+              arvlMsg3: String(item.arvlMsg3 || ''),
+              barvlDt: Number(item.barvlDt) || 0,
+              btrainSttus: String(item.btrainSttus || '일반'),
+              lstcarAt: String(item.lstcarAt || '0') === '1',
+              recptnDt: String(item.recptnDt || '')
+            };
+          }).sort((a, b) => a.barvlDt - b.barvlDt);
+          if (arrivals.length || subKey) {
+            return sendJson(res, 200, {
+              configured: true,
+              source: subKey ? 'seoul_openapi' : 'seoul_openapi_sample',
+              station: arrivals[0]?.stationName || normalized,
+              totalCount: arrivals.length,
+              arrivals
+            });
+          }
+        } else if (subKey && code === 'INFO-200') {
           return sendJson(res, 200, {
             configured: true,
+            source: 'seoul_openapi',
             station: normalized,
             arrivals: [],
             info: `'${normalized}'역의 현재 운행/도착 열차 정보가 없습니다.`
           });
         }
-        recordError('subway', 400, `${code}: ${msg}`);
-        return sendJson(res, 400, { error: `서울 지하철 API 응답(${code}): ${msg}` });
+      } catch (e) {
+        recordError('subway_openapi', 502, e.message);
       }
-      const rawArr = Array.isArray(payload.realtimeArrivalList) ? payload.realtimeArrivalList : [];
-      const arrivals = rawArr.map(item => {
-        const meta = SUBWAY_LINE_META[String(item.subwayId || '')] || { name: `${item.subwayId || '노선'}`, color: '#0284c7' };
-        return {
-          subwayId: String(item.subwayId || ''),
-          lineName: meta.name,
-          lineColor: meta.color,
-          stationName: String(item.statnNm || normalized),
-          updnLine: String(item.updnLine || ''),
-          trainLineNm: String(item.trainLineNm || ''),
-          bstatnNm: String(item.bstatnNm || ''),
-          arvlMsg2: String(item.arvlMsg2 || ''),
-          arvlMsg3: String(item.arvlMsg3 || ''),
-          barvlDt: Number(item.barvlDt) || 0,
-          btrainSttus: String(item.btrainSttus || '일반'),
-          lstcarAt: String(item.lstcarAt || '0') === '1',
-          recptnDt: String(item.recptnDt || '')
-        };
-      }).sort((a, b) => a.barvlDt - b.barvlDt);
+    }
 
+    // Live fallback via Seoul Metro SMSS real-time train map (1~8호선 전 역 지원)
+    try {
+      const smss = await fetchSmssSubwayArrivals(rawStation);
+      let info = '';
+      if (!smss.arrivals.length) {
+        if (smss.otherLines.length && !smss.matchedLines.length) {
+          info = `'${smss.station}'역(${smss.otherLines.join('·')})은 민자/코레일 전용 구간으로 서울교통공사 실시간 열차(1~8호선) 대상 외입니다. 전체 노선 조회는 SEOUL_SUBWAY_API_KEY 설정 시 지원됩니다.`;
+        } else if (smss.matchedLines.length) {
+          info = `'${smss.station}'역(${smss.matchedLines.join('·')})에 현재 접근 중인 열차가 없거나 운행 시간 외입니다.`;
+        } else {
+          info = `'${normalized}'역 정보를 찾지 못했습니다. 역 이름(예: 강남, 신촌, 홍대입구, 잠실, 사당)을 확인해 주세요.`;
+        }
+      } else if (smss.otherLines.length) {
+        info = `서울교통공사 실시간 열차 (${smss.matchedLines.join('·')}) 기준 · ${smss.otherLines.join('·')}은 API 키 설정 시 추가 표시`;
+      } else {
+        info = `서울교통공사 실시간 열차 위치 연동 (${smss.matchedLines.join('·')})`;
+      }
       return sendJson(res, 200, {
         configured: true,
-        station: arrivals[0]?.stationName || normalized,
-        totalCount: arrivals.length,
-        arrivals
+        source: 'seoulmetro_smss',
+        station: smss.station || normalized,
+        totalCount: smss.arrivals.length,
+        arrivals: smss.arrivals,
+        info
       });
     } catch (e) {
       recordError('subway', 502, e.message);
@@ -1011,12 +1827,6 @@ async function handleTransitRoute(req, res, urlObj) {
   }
 
   const key = process.env.BUS_API_KEY || process.env.TRANSIT_API_KEY || '';
-  if (!key) {
-    return sendJson(res, 503, {
-      configured: false,
-      error: '공공 교통 API 키(BUS_API_KEY)가 서버에 설정되지 않았습니다.'
-    });
-  }
 
   if (action === 'stations') {
     const keyword = (urlObj.searchParams.get('keyword') || '').trim();
@@ -1037,28 +1847,44 @@ async function handleTransitRoute(req, res, urlObj) {
       });
     }
 
+    if (key) {
+      try {
+        const sUrl = `https://apis.data.go.kr/6410000/busstationservice/v2/getBusStationListv2?serviceKey=${normalizeDataGoKey(key)}&keyword=${encodeURIComponent(keyword)}&format=json`;
+        const r = await fetch(sUrl, { signal: AbortSignal.timeout(4000) });
+        const text = await r.text();
+        let data = null;
+        try { data = JSON.parse(text); } catch {}
+        const list = data?.response?.msgBody?.busStationList;
+        if (r.ok && data?.response?.msgHeader?.resultCode === 0 && list) {
+          const arr = Array.isArray(list) ? list : [list];
+          return sendJson(res, 200, {
+            configured: true,
+            source: 'busstationservice_v2',
+            stations: arr.slice(0, 15).map(st => ({
+              stationId: String(st.stationId),
+              stationName: String(st.stationName || ''),
+              regionName: String(st.regionName || '경기'),
+              mobileNo: String(st.mobileNo || '')
+            }))
+          });
+        }
+      } catch {
+        // Fall back to GBIS below
+      }
+    }
+
     try {
-      const sUrl = `https://apis.data.go.kr/6410000/busstationservice/v2/getBusStationListv2?serviceKey=${encodeURIComponent(key)}&keyword=${encodeURIComponent(keyword)}&format=json`;
-      const r = await fetch(sUrl, { signal: AbortSignal.timeout(4000) });
-      const text = await r.text();
-      let data = null;
-      try { data = JSON.parse(text); } catch {}
-      const list = data?.response?.msgBody?.busStationList;
-      if (r.ok && data?.response?.msgHeader?.resultCode === 0 && list) {
-        const arr = Array.isArray(list) ? list : [list];
+      const gbisStations = await searchGbisStations(keyword);
+      if (gbisStations.length) {
         return sendJson(res, 200, {
           configured: true,
-          source: 'busstationservice_v2',
-          stations: arr.slice(0, 15).map(st => ({
-            stationId: String(st.stationId),
-            stationName: String(st.stationName || ''),
-            regionName: String(st.regionName || '경기'),
-            mobileNo: String(st.mobileNo || '')
-          }))
+          source: 'gbis_live',
+          note: `경기도 버스정보시스템(GBIS) 실시간 검색 결과 ${gbisStations.length}건`,
+          stations: gbisStations.slice(0, 15)
         });
       }
-    } catch {
-      // Fall back below
+    } catch (e) {
+      recordError('transit_gbis_search', 502, e.message);
     }
 
     const q = keyword.toLowerCase();
@@ -1068,7 +1894,7 @@ async function handleTransitRoute(req, res, urlObj) {
     return sendJson(res, 200, {
       configured: true,
       source: 'verified_presets',
-      note: '현재 키는 [버스도착정보 서비스 v2] 전용입니다. 주요 정류장 선택 또는 9자리 정류장 ID 입력으로 실시간 도착을 조회할 수 있습니다.',
+      note: '일치하는 검색 결과가 없어 주요 정류장 목록을 표시합니다. 정류장 이름이나 9자리 정류장 ID로 조회할 수 있습니다.',
       stations: matched.length ? matched : VERIFIED_GYEONGGI_STATIONS
     });
   }
@@ -1078,51 +1904,79 @@ async function handleTransitRoute(req, res, urlObj) {
     if (!stationId) {
       return sendJson(res, 400, { error: '조회할 정류장 ID(stationId)가 필요합니다.' });
     }
-    try {
-      const aUrl = `https://apis.data.go.kr/6410000/busarrivalservice/v2/getBusArrivalListv2?serviceKey=${encodeURIComponent(key)}&stationId=${encodeURIComponent(stationId)}&format=json`;
-      const r = await fetch(aUrl, { signal: AbortSignal.timeout(5000) });
-      const text = await r.text();
-      let data = null;
-      try { data = JSON.parse(text); } catch {}
-      if (!r.ok || !data?.response) {
-        const errMsg = data?.OpenAPI_ServiceResponse?.cmmMsgHeader?.returnAuthMsg || `HTTP ${r.status}`;
-        recordError('transit', r.status || 502, errMsg);
-        return sendJson(res, r.status >= 400 ? r.status : 502, { error: `경기도 버스 API 오류: ${errMsg}` });
-      }
-      const header = data.response.msgHeader || {};
-      if (Number(header.resultCode) !== 0) {
-        // resultCode 4 = 결과 없음
-        if (Number(header.resultCode) === 4) {
-          return sendJson(res, 200, { configured: true, stationId, queryTime: header.queryTime, arrivals: [], info: '현재 운행 중인 도착 예정 버스가 없습니다.' });
-        }
-        recordError('transit', 400, `${header.resultCode}: ${header.resultMessage}`);
-        return sendJson(res, 400, { error: `버스 API 응답(${header.resultCode}): ${header.resultMessage || '조회 실패'}` });
-      }
-      const rawList = data.response.msgBody?.busArrivalList;
-      const arr = Array.isArray(rawList) ? rawList : (rawList ? [rawList] : []);
-      const arrivals = arr.map(item => ({
-        routeId: String(item.routeId || ''),
-        routeName: String(item.routeName || ''),
-        routeDestName: String(item.routeDestName || ''),
-        flag: String(item.flag || ''),
-        predictTime1: item.predictTime1 !== '' && item.predictTime1 != null ? Number(item.predictTime1) : null,
-        predictTime2: item.predictTime2 !== '' && item.predictTime2 != null ? Number(item.predictTime2) : null,
-        locationNo1: item.locationNo1 !== '' && item.locationNo1 != null ? Number(item.locationNo1) : null,
-        stationNm1: String(item.stationNm1 || ''),
-        remainSeatCnt1: item.remainSeatCnt1 !== '' && item.remainSeatCnt1 != null && Number(item.remainSeatCnt1) >= 0 ? Number(item.remainSeatCnt1) : null,
-        plateNo1: String(item.plateNo1 || ''),
-        lowPlate1: String(item.lowPlate1 || '') === '1'
-      })).sort((a, b) => (a.predictTime1 ?? 999) - (b.predictTime1 ?? 999));
 
+    if (key) {
+      try {
+        const aUrl = `https://apis.data.go.kr/6410000/busarrivalservice/v2/getBusArrivalListv2?serviceKey=${normalizeDataGoKey(key)}&stationId=${encodeURIComponent(stationId)}&format=json`;
+        const r = await fetch(aUrl, { signal: AbortSignal.timeout(5000) });
+        const text = await r.text();
+        let data = null;
+        try { data = JSON.parse(text); } catch {}
+        if (r.ok && data?.response) {
+          const header = data.response.msgHeader || {};
+          if (Number(header.resultCode) === 0) {
+            const rawList = data.response.msgBody?.busArrivalList;
+            const arr = Array.isArray(rawList) ? rawList : (rawList ? [rawList] : []);
+            const arrivals = arr.map(mapBusArrivalItem).sort((a, b) => (a.predictTime1 ?? 999) - (b.predictTime1 ?? 999));
+            return sendJson(res, 200, {
+              configured: true,
+              source: 'data_go_kr_v2',
+              stationId,
+              queryTime: header.queryTime || '',
+              arrivals
+            });
+          }
+          if (Number(header.resultCode) === 4) {
+            return sendJson(res, 200, {
+              configured: true,
+              source: 'data_go_kr_v2',
+              stationId,
+              queryTime: header.queryTime,
+              arrivals: [],
+              info: '현재 운행 중인 도착 예정 버스가 없습니다.'
+            });
+          }
+        }
+      } catch (e) {
+        recordError('transit_datago', 502, e.message);
+      }
+    }
+
+    // Live fallback via Gyeonggi GBIS official endpoint
+    try {
+      const gbis = await fetchGbisArrivals(stationId);
       return sendJson(res, 200, {
         configured: true,
+        source: 'gbis_live',
         stationId,
-        queryTime: header.queryTime || '',
-        arrivals
+        stationName: gbis.stationName,
+        queryTime: gbis.queryTime,
+        arrivals: gbis.arrivals,
+        info: gbis.arrivals.length
+          ? `경기도 버스정보시스템(GBIS) 실시간 연동`
+          : (gbis.routeCount ? `경유 노선 ${gbis.routeCount}개 중 현재 도착 예정인 버스가 없습니다.` : '현재 운행 중인 도착 예정 버스가 없습니다.')
       });
     } catch (e) {
       recordError('transit', 502, e.message);
       return sendJson(res, 502, { error: `경기도 버스 도착 서버 연결 실패: ${e.message}` });
+    }
+  }
+
+  if (action === 'bus_route') {
+    const routeId = (urlObj.searchParams.get('routeId') || '').trim();
+    if (!routeId) {
+      return sendJson(res, 400, { error: '조회할 노선 ID(routeId)가 필요합니다.' });
+    }
+    try {
+      const routeData = await fetchGbisBusRoute(routeId);
+      return sendJson(res, 200, {
+        configured: true,
+        source: 'gbis_live_route',
+        ...routeData
+      });
+    } catch (e) {
+      recordError('transit_bus_route', 502, e.message);
+      return sendJson(res, 502, { error: `버스 노선 실시간 위치 조회 실패: ${e.message}` });
     }
   }
 
@@ -1248,9 +2102,137 @@ async function handleSheetSyncRoute(req, res, urlObj) {
   return sendJson(res, 405, { error: 'GET 또는 POST 요청만 지원합니다.' });
 }
 
+const mapTileCache = new Map();
+
+async function handleMapTileRoute(req, res, urlObj) {
+  const rawStyle = String(urlObj.searchParams.get('style') || 'voyager').trim();
+  const style = ['voyager', 'carto', 'dark', 'esri', 'osm'].includes(rawStyle) ? rawStyle : 'voyager';
+  const z = Number(urlObj.searchParams.get('z'));
+  const x = Number(urlObj.searchParams.get('x'));
+  const y = Number(urlObj.searchParams.get('y'));
+  if (!Number.isInteger(z) || !Number.isInteger(x) || !Number.isInteger(y) || z < 0 || z > 19) {
+    return sendJson(res, 400, { error: '유효하지 않은 지도 타일 좌표입니다.' });
+  }
+  const maxIdx = 1 << z;
+  if (x < 0 || y < 0 || x >= maxIdx || y >= maxIdx) {
+    return sendJson(res, 400, { error: '범위를 벗어난 지도 타일 좌표입니다.' });
+  }
+
+  const cacheKey = `${style}:${z}:${x}:${y}`;
+  const cached = mapTileCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    res.writeHead(200, {
+      'Content-Type': cached.contentType,
+      'Cache-Control': 'public, max-age=86400',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Tile-Source': cached.source || 'cache',
+      'X-Map-Needs-Dark': cached.needsDark ? '1' : '0'
+    });
+    return res.end(req.method === 'HEAD' ? undefined : cached.buf);
+  }
+
+  const cartoKey = String(process.env.CARTO_API_KEY || '').trim();
+  const keySuffix = cartoKey ? `?api_key=${encodeURIComponent(cartoKey)}` : '';
+  const sub = ['a', 'b', 'c', 'd'][(x + y) & 3];
+  const sub3 = ['a', 'b', 'c'][(x + y) % 3];
+  const esriUrl = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${z}/${y}/${x}`;
+  const osmUrl = `https://tile.openstreetmap.org/${z}/${x}/${y}.png`;
+  const osmDeUrl = `https://tile.openstreetmap.de/${z}/${x}/${y}.png`;
+  const osmHotUrl = `https://${sub3}.tile.openstreetmap.fr/hot/${z}/${x}/${y}.png`;
+  const cartoLight = `https://${sub}.basemaps.cartocdn.com/rastertiles/voyager/${z}/${x}/${y}.png${keySuffix}`;
+  const cartoDark = `https://${sub}.basemaps.cartocdn.com/dark_all/${z}/${x}/${y}.png${keySuffix}`;
+
+  const candidates = style === 'esri'
+    ? [
+        { url: esriUrl, source: 'esri', needsDark: true, minBytes: 2700 },
+        { url: osmUrl, source: 'osm', needsDark: true, minBytes: 300 },
+        { url: osmDeUrl, source: 'osm-de', needsDark: true, minBytes: 300 }
+      ]
+    : style === 'dark'
+      ? [
+          { url: cartoDark, source: 'carto-dark', needsDark: false, minBytes: 3000, rejectWatermark: true },
+          { url: osmUrl, source: 'osm', needsDark: true, minBytes: 300 },
+          { url: osmDeUrl, source: 'osm-de', needsDark: true, minBytes: 300 },
+          { url: esriUrl, source: 'esri', needsDark: true, minBytes: 2700 }
+        ]
+      : [
+          { url: cartoLight, source: 'carto', needsDark: false, minBytes: 3000, rejectWatermark: true },
+          { url: osmUrl, source: 'osm', needsDark: false, minBytes: 300 },
+          { url: osmDeUrl, source: 'osm-de', needsDark: false, minBytes: 300 },
+          { url: osmHotUrl, source: 'osm-hot', needsDark: false, minBytes: 300 },
+          { url: esriUrl, source: 'esri', needsDark: false, minBytes: 300 }
+        ];
+
+  for (const cand of candidates) {
+    try {
+      const r = await fetch(cand.url, {
+        headers: {
+          'User-Agent': 'VertexStudentPlatform/1.0 (+https://vertex.synox.app)',
+          'Accept': 'image/png,image/jpeg,image/*;q=0.9,*/*;q=0.5'
+        },
+        signal: AbortSignal.timeout(5500)
+      });
+      if (!r.ok) continue;
+      const etag = String(r.headers.get('etag') || '').toLowerCase();
+      if (cand.rejectWatermark && etag.includes('wm-')) continue;
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (!buf.length) continue;
+      if (cand.minBytes && buf.length < cand.minBytes) continue;
+      const contentType = r.headers.get('content-type') || (cand.url.includes('arcgisonline') ? 'image/jpeg' : 'image/png');
+      if (mapTileCache.size >= 600) {
+        const firstKey = mapTileCache.keys().next().value;
+        if (firstKey) mapTileCache.delete(firstKey);
+      }
+      mapTileCache.set(cacheKey, {
+        buf,
+        contentType,
+        source: cand.source,
+        needsDark: cand.needsDark,
+        expiresAt: Date.now() + 30 * 60 * 1000
+      });
+      res.writeHead(200, {
+        'Content-Type': contentType,
+        'Cache-Control': 'public, max-age=86400',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Tile-Source': cand.source,
+        'X-Map-Needs-Dark': cand.needsDark ? '1' : '0'
+      });
+      return res.end(req.method === 'HEAD' ? undefined : buf);
+    } catch {}
+  }
+
+  res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+  return res.end('Map tile unavailable');
+}
+
 const server = createServer(async (req, res) => {
   const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const path = decodeURIComponent(urlObj.pathname);
+
+  if (path === '/api/map/config' && req.method === 'GET') {
+    const kakaoJsKey = String(process.env.KAKAO_JS_KEY || '').trim();
+    const cartoKey = String(process.env.CARTO_API_KEY || '').trim();
+    return sendJson(res, 200, {
+      ok: true,
+      kakaoConfigured: !!kakaoJsKey,
+      kakaoJsKey,
+      cartoConfigured: !!cartoKey,
+      tileProxyReady: true
+    });
+  }
+
+  if (path === '/api/map/tile') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405);
+      return res.end();
+    }
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`tile:${ip}`, 600, 12000)) {
+      res.writeHead(429);
+      return res.end('Too Many Requests');
+    }
+    return handleMapTileRoute(req, res, urlObj);
+  }
 
   if (path.startsWith('/api/')) {
     opsState.totalApiRequests++;
@@ -1286,9 +2268,16 @@ const server = createServer(async (req, res) => {
               : '미설정',
           neisConfigured: !!process.env.NEIS_API_KEY,
           kmaWeatherConfigured: kmaKey,
-          busConfigured: busKey,
-          seoulSubwayConfigured: subwayKey,
-          transitConfigured: busKey || subwayKey,
+          busConfigured: true,
+          busKeyConfigured: busKey,
+          busProvider: busKey ? '공공데이터포털 API 키 + GBIS 실시간 폴백' : '경기도 GBIS 실시간 연동',
+          seoulSubwayConfigured: true,
+          seoulSubwayKeyConfigured: subwayKey,
+          subwayProvider: subwayKey ? '서울 열린데이터광장 API + 서울교통공사 폴백' : '서울교통공사(1~8호선) 실시간 연동',
+          transitConfigured: true,
+          cartoConfigured: !!String(process.env.CARTO_API_KEY || '').trim(),
+          kakaoConfigured: !!String(process.env.KAKAO_JS_KEY || '').trim(),
+          mapProvider: String(process.env.KAKAO_JS_KEY || '').trim() ? '카카오맵 SDK + OSM/CARTO 프록시 폴백' : 'OSM/CARTO/Esri 지도 프록시',
           sheetSyncConfigured,
           weatherProvider: kmaKey ? '기상청 API 키 탑재 + Open-Meteo 폴백' : 'Open-Meteo (Public)'
         },
@@ -1358,7 +2347,7 @@ const server = createServer(async (req, res) => {
       'Content-Type': mime[extname(name)] || 'application/octet-stream',
       'Cache-Control': 'no-cache',
       'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'no-referrer'
+      'Referrer-Policy': 'strict-origin-when-cross-origin'
     });
     res.end(req.method === 'HEAD' ? undefined : data);
   } catch {
