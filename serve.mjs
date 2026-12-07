@@ -2036,6 +2036,15 @@ async function handleSheetSyncRoute(req, res, urlObj) {
   const appsToken = String(process.env.APPS_SCRIPT_TOKEN || '').trim();
   const targetBase = parsedUrl.toString();
 
+  const describeAppsScriptFailure = (status, rawText, parsed) => {
+    if (parsed?.error) return parsed.error;
+    const isAccessHtml = status === 401 || status === 403 || /ServiceLogin|accounts\.google\.com|액세스|アクセス|Access Denied|권한/i.test(rawText || '');
+    if (isAccessHtml) {
+      return `Apps Script 접근 권한 거부(HTTP ${status || 403}). [배포 > 배포 관리]에서 '액세스 권한이 있는 사용자'를 [모든 사용자]로 설정해 주세요. (학교·기관 Google 계정 정책으로 '모든 사용자'가 막혀 있다면 개인 @gmail.com 계정 시트에 배포해야 합니다.)`;
+    }
+    return `Apps Script 응답 오류 (HTTP ${status || 502})`;
+  };
+
   if (req.method === 'GET') {
     try {
       const sep = targetBase.includes('?') ? '&' : '?';
@@ -2049,7 +2058,7 @@ async function handleSheetSyncRoute(req, res, urlObj) {
       let data = null;
       try { data = JSON.parse(text); } catch {}
       if (!upstream.ok || !data || data.ok === false) {
-        const msg = data?.error || `Apps Script 응답 오류 (HTTP ${upstream.status})`;
+        const msg = describeAppsScriptFailure(upstream.status, text, data);
         recordError('sheet-sync', upstream.status || 502, msg);
         return sendJson(res, 502, { configured: true, ok: false, error: msg });
       }
@@ -2087,7 +2096,7 @@ async function handleSheetSyncRoute(req, res, urlObj) {
       let data = null;
       try { data = JSON.parse(text); } catch {}
       if (!upstream.ok || !data || data.ok === false) {
-        const msg = data?.error || `Apps Script 저장 오류 (HTTP ${upstream.status})`;
+        const msg = describeAppsScriptFailure(upstream.status, text, data);
         recordError('sheet-sync', upstream.status || 502, msg);
         return sendJson(res, 502, { configured: true, ok: false, error: msg });
       }
